@@ -68,8 +68,8 @@ class GravityLauncherView(context: Context) : View(context) {
     }
 
     fun updateGravity(sensorX: Float, sensorY: Float) {
-        gx = -sensorX * 1.45f
-        gy = sensorY * 1.45f
+        gx = (-sensorX * 0.9f).coerceIn(-12f, 12f)
+        gy = (sensorY * 0.9f).coerceIn(-12f, 12f)
     }
 
     fun loadInstalledApps() {
@@ -190,8 +190,10 @@ class GravityLauncherView(context: Context) : View(context) {
     private fun stepPhysics() {
         if (width == 0 || height == 0) return
 
-        val damping = 0.985f
-        val bounce = 0.42f
+        val damping = 0.96f
+        val bounce = 0.32f
+        val maxSpeed = 28f
+        val maxAngularSpeed = 2.5f
         val minX = 0f
         val maxX = width.toFloat()
         val minY = topInset
@@ -200,37 +202,37 @@ class GravityLauncherView(context: Context) : View(context) {
         for (app in apps) {
             if (app.isDragged) continue
 
-            app.vx = (app.vx + gx * 0.35f) * damping
-            app.vy = (app.vy + gy * 0.35f) * damping
+            app.vx = ((app.vx + gx * 0.25f) * damping).coerceIn(-maxSpeed, maxSpeed)
+            app.vy = ((app.vy + gy * 0.25f) * damping).coerceIn(-maxSpeed, maxSpeed)
 
             app.x += app.vx
             app.y += app.vy
 
+            app.vAngle = (app.vAngle * 0.86f).coerceIn(-maxAngularSpeed, maxAngularSpeed)
             app.angle = (app.angle + app.vAngle) % 360f
-            app.vAngle *= 0.95f
 
             if (app.x - app.radius < minX) {
                 app.x = minX + app.radius
                 triggerMicroHaptic(abs(app.vx))
                 app.vx = -app.vx * bounce
-                app.vAngle += app.vy * 0.15f
+                app.vAngle = (app.vAngle + app.vy * 0.02f).coerceIn(-maxAngularSpeed, maxAngularSpeed)
             } else if (app.x + app.radius > maxX) {
                 app.x = maxX - app.radius
                 triggerMicroHaptic(abs(app.vx))
                 app.vx = -app.vx * bounce
-                app.vAngle -= app.vy * 0.15f
+                app.vAngle = (app.vAngle - app.vy * 0.02f).coerceIn(-maxAngularSpeed, maxAngularSpeed)
             }
 
             if (app.y - app.radius < minY) {
                 app.y = minY + app.radius
                 triggerMicroHaptic(abs(app.vy))
                 app.vy = -app.vy * bounce
-                app.vAngle -= app.vx * 0.15f
+                app.vAngle = (app.vAngle - app.vx * 0.02f).coerceIn(-maxAngularSpeed, maxAngularSpeed)
             } else if (app.y + app.radius > maxY) {
                 app.y = maxY - app.radius
                 triggerMicroHaptic(abs(app.vy))
                 app.vy = -app.vy * bounce
-                app.vAngle += app.vx * 0.15f
+                app.vAngle = (app.vAngle + app.vx * 0.02f).coerceIn(-maxAngularSpeed, maxAngularSpeed)
             }
         }
 
@@ -269,14 +271,14 @@ class GravityLauncherView(context: Context) : View(context) {
                         if (velAlongNormal < 0) {
                             val impulse = -(1f + bounce) * velAlongNormal * 0.5f
                             if (!a.isDragged) {
-                                a.vx -= impulse * nx
-                                a.vy -= impulse * ny
-                                a.vAngle -= impulse * 0.25f
+                                a.vx = (a.vx - impulse * nx).coerceIn(-maxSpeed, maxSpeed)
+                                a.vy = (a.vy - impulse * ny).coerceIn(-maxSpeed, maxSpeed)
+                                a.vAngle = (a.vAngle - impulse * 0.03f).coerceIn(-maxAngularSpeed, maxAngularSpeed)
                             }
                             if (!b.isDragged) {
-                                b.vx += impulse * nx
-                                b.vy += impulse * ny
-                                b.vAngle += impulse * 0.25f
+                                b.vx = (b.vx + impulse * nx).coerceIn(-maxSpeed, maxSpeed)
+                                b.vy = (b.vy + impulse * ny).coerceIn(-maxSpeed, maxSpeed)
+                                b.vAngle = (b.vAngle + impulse * 0.03f).coerceIn(-maxAngularSpeed, maxAngularSpeed)
                             }
                         }
                     }
@@ -311,6 +313,7 @@ class GravityLauncherView(context: Context) : View(context) {
                     isDragged = true
                     vx = 0f
                     vy = 0f
+                    vAngle = 0f
                     apps.remove(this)
                     apps.add(this)
                 }
@@ -326,8 +329,8 @@ class GravityLauncherView(context: Context) : View(context) {
                     }
                     app.x = event.x
                     app.y = event.y
-                    app.vx = dx * 0.8f
-                    app.vy = dy * 0.8f
+                    app.vx = (dx * 0.6f).coerceIn(-maxSpeed, maxSpeed)
+                    app.vy = (dy * 0.6f).coerceIn(-maxSpeed, maxSpeed)
                     lastTouchX = event.x
                     lastTouchY = event.y
                 }
