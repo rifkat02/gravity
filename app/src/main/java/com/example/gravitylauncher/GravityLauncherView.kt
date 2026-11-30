@@ -17,6 +17,9 @@ class GravityLauncherView(context: Context) : View(context) {
     private var gx = 0f
     private var gy = 9.8f
 
+    private val maxSpeed = 28f
+    private val maxAngularSpeed = 2.5f
+
     private var topInset = 0f
     private var bottomInset = 0f
 
@@ -192,8 +195,6 @@ class GravityLauncherView(context: Context) : View(context) {
 
         val damping = 0.96f
         val bounce = 0.32f
-        val maxSpeed = 28f
-        val maxAngularSpeed = 2.5f
         val minX = 0f
         val maxX = width.toFloat()
         val minY = topInset
