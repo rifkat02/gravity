@@ -8,18 +8,22 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private lateinit var launcherView: GravityLauncherView
     private lateinit var sensorManager: SensorManager
     private var gravitySensor: Sensor? = null
+
+    private var lastShakeTime = 0L
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -50,6 +54,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         gravitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
+        launcherView.refreshDefaultLauncherState()
         launcherView.loadInstalledApps()
 
         val filter = IntentFilter().apply {
@@ -58,11 +63,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             addAction(Intent.ACTION_PACKAGE_CHANGED)
             addDataScheme("package")
         }
-        registerReceiver(packageReceiver, filter)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(packageReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(packageReceiver, filter)
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        launcherView.refreshDefaultLauncherState()
         gravitySensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
@@ -74,12 +84,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        launcherView.releaseSounds()
         unregisterReceiver(packageReceiver)
+        super.onDestroy()
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        launcherView.updateGravity(event.values[0], event.values[1])
+        val sx = event.values[0]
+        val sy = event.values[1]
+        val sz = event.values[2]
+
+        launcherView.updateGravity(sx, sy)
+
+        // Оценка встряхивания по отклонению модуля вектора от ~9.8 м/с²
+        val totalForce = sqrt((sx * sx + sy * sy + sz * sz).toDouble()).toFloat()
+        val deltaForce = kotlin.math.abs(totalForce - SensorManager.GRAVITY_EARTH)
+        val now = System.currentTimeMillis()
+        if (deltaForce > 9.5f && now - lastShakeTime > 650L) {
+            lastShakeTime = now
+            launcherView.shakeApps()
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
