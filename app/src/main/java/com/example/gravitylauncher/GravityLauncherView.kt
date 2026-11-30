@@ -4,10 +4,18 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.*
 import android.graphics.drawable.Drawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.SoundPool
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.*
 import kotlin.random.Random
 
@@ -16,11 +24,12 @@ class GravityLauncherView(context: Context) : View(context) {
     private val apps = mutableListOf<AppItem>()
 
     private var gx = 0f
-    private var gy = 0f
+    private var gy = 9.8f
     private var targetGx = 0f
-    private var targetGy = 0f
+    private var targetGy = 9.8f
 
-    private val maxSpeed = 14f
+    private val maxSpeed = 20f
+    private val soundEnabled = true
 
     private var topInset = 0f
     private var bottomInset = 0f
@@ -33,48 +42,42 @@ class GravityLauncherView(context: Context) : View(context) {
     private var isDraggingMoved = false
 
     private var lastHapticTime = 0L
-    private var isAquariumMode = true
-    private var animTime = 0f
+    private var lastSoundTime = 0L
 
-    private val waterTintPaint = Paint().apply {
-        color = Color.argb(115, 8, 28, 46)
-    }
+    private var soundPool: SoundPool? = null
+    private var bumpSoundId = 0
+    private var snapSoundId = 0
 
-    private val fishBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(155, 95, 195, 235)
-    }
-
-    private val fishOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2.5f
-        color = Color.argb(190, 210, 245, 255)
+    private val bgDimPaint = Paint().apply {
+        color = Color.argb(105, 12, 16, 26)
     }
 
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(65, 0, 10, 20)
+        color = Color.argb(85, 0, 0, 0)
+    }
+
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+        color = Color.argb(115, 255, 255, 255)
     }
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(175, 235, 250, 255)
+        color = Color.argb(165, 255, 255, 255)
         textSize = 34f
         textAlign = Paint.Align.CENTER
     }
 
-    private val fishPath = Path()
-    private val tailPath = Path()
-    private val bodyRect = RectF()
+    private val squareRect = RectF()
+    private val shadowRect = RectF()
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDoubleTap(e: MotionEvent): Boolean {
             if (draggedApp == null) {
-                if (isAquariumMode) {
-                    isAquariumMode = false
-                    arrangeInGrid()
-                } else {
-                    startAquarium()
-                }
+                arrangeInGrid()
+                playSnapSound()
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 return true
             }
@@ -82,21 +85,120 @@ class GravityLauncherView(context: Context) : View(context) {
         }
     })
 
+    init {
+        initSounds()
+    }
+
+    private fun initSounds() {
+        if (!soundEnabled) return
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
+            soundPool = SoundPool.Builder()
+                .setMaxStreams(4)
+                .setAudioAttributes(attrs)
+                .build()
+
+            val bumpFile = writeToneWavToCache("gravity_bump.wav", durationMs = 24, startFreq = 155.0, endFreq = 68.0, volume = 0.22)
+            val snapFile = writeToneWavToCache("gravity_snap.wav", durationMs = 42, startFreq = 340.0, endFreq = 520.0, volume = 0.18)
+
+            bumpSoundId = soundPool?.load(bumpFile.absolutePath, 1) ?: 0
+            snapSoundId = soundPool?.load(snapFile.absolutePath, 1) ?: 0
+        } catch (_: Exception) {
+            soundPool = null
+        }
+    }
+
+    private fun writeToneWavToCache(
+        fileName: String,
+        durationMs: Int,
+        startFreq: Double,
+        endFreq: Double,
+        volume: Double
+    ): File {
+        val sampleRate = 22050
+        val numSamples = max(1, (sampleRate * durationMs) / 1000)
+        val pcmData = ByteArray(numSamples * 2)
+
+        for (i in 0 until numSamples) {
+            val progress = i.toDouble() / numSamples
+            val freq = startFreq + (endFreq - startFreq) * progress
+            val envelope = sin(PI * progress) // плавная атака и затухание без щелчков
+            val sample = sin(2.0 * PI * freq * i / sampleRate) * envelope * volume
+            val pcmValue = (sample * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+
+            pcmData[i * 2] = (pcmValue.toInt() and 0xff).toByte()
+            pcmData[i * 2 + 1] = ((pcmValue.toInt() shr 8) and 0xff).toByte()
+        }
+
+        val wavBytes = wrapPcmInWav(pcmData, sampleRate, 1, 16)
+        val outFile = File(context.cacheDir, fileName)
+        FileOutputStream(outFile).use { it.write(wavBytes) }
+        return outFile
+    }
+
+    private fun wrapPcmInWav(pcmData: ByteArray, sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
+        val byteRate = sampleRate * channels * bitsPerSample / 8
+        val totalDataLen = pcmData.size + 36
+        val out = ByteArrayOutputStream(pcmData.size + 44)
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+
+        header.put("RIFF".toByteArray(Charsets.US_ASCII))
+        header.putInt(totalDataLen)
+        header.put("WAVE".toByteArray(Charsets.US_ASCII))
+        header.put("fmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16)
+        header.putShort(1) // PCM
+        header.putShort(channels.toShort())
+        header.putInt(sampleRate)
+        header.putInt(byteRate)
+        header.putShort((channels * bitsPerSample / 8).toShort())
+        header.putShort(bitsPerSample.toShort())
+        header.put("data".toByteArray(Charsets.US_ASCII))
+        header.putInt(pcmData.size)
+
+        out.write(header.array())
+        out.write(pcmData)
+        return out.toByteArray()
+    }
+
+    private fun playBumpSound(speed: Float) {
+        if (!soundEnabled || bumpSoundId == 0) return
+        val now = System.currentTimeMillis()
+        if (speed > 7f && now - lastSoundTime > 85L) {
+            lastSoundTime = now
+            val vol = ((speed - 6f) / 16f).coerceIn(0.15f, 0.75f)
+            soundPool?.play(bumpSoundId, vol, vol, 1, 0, 1.0f)
+        }
+    }
+
+    private fun playSnapSound() {
+        if (!soundEnabled || snapSoundId == 0) return
+        soundPool?.play(snapSoundId, 0.5f, 0.5f, 1, 0, 1.0f)
+    }
+
+    fun releaseSounds() {
+        soundPool?.release()
+        soundPool = null
+    }
+
     fun setSystemInsets(top: Int, bottom: Int) {
         topInset = top.toFloat()
         bottomInset = bottom.toFloat()
     }
 
     fun updateGravity(sensorX: Float, sensorY: Float) {
-        // В воде рыбки реагируют на наклон телефона, но не падают камнем вниз
-        var nx = -sensorX * 0.45f
-        var ny = (sensorY - 4.5f) * 0.35f
+        var nx = -sensorX
+        var ny = sensorY
 
-        if (abs(nx) < 0.2f) nx = 0f
-        if (abs(ny) < 0.2f) ny = 0f
+        if (abs(nx) < 0.25f) nx = 0f
+        if (abs(ny) < 0.25f) ny = 0f
 
-        targetGx = nx.coerceIn(-6f, 6f)
-        targetGy = ny.coerceIn(-6f, 6f)
+        targetGx = nx.coerceIn(-12f, 12f)
+        targetGy = ny.coerceIn(-12f, 12f)
     }
 
     fun loadInstalledApps() {
@@ -109,8 +211,8 @@ class GravityLauncherView(context: Context) : View(context) {
             val myPackage = context.packageName
 
             val density = resources.displayMetrics.density
-            val iconDiameter = (54 * density).toInt()
-            val radius = iconDiameter / 2f
+            val iconSize = (58 * density).toInt()
+            val halfSize = iconSize / 2f
 
             val loaded = mutableListOf<AppItem>()
             for (info in resolveInfos) {
@@ -118,18 +220,16 @@ class GravityLauncherView(context: Context) : View(context) {
                 if (pkg == myPackage) continue
                 val label = info.loadLabel(pm).toString()
                 val drawable = info.loadIcon(pm)
-                val circularBmp = createCircularIcon(drawable, iconDiameter)
+                val roundedBmp = createRoundedSquareIcon(drawable, iconSize)
 
                 loaded.add(
                     AppItem(
                         label = label,
                         packageName = pkg,
-                        iconBitmap = circularBmp,
+                        iconBitmap = roundedBmp,
                         x = Random.nextFloat() * 600f + 100f,
-                        y = Random.nextFloat() * 600f + 150f,
-                        vx = Random.nextFloat() * 3f - 1.5f,
-                        vy = Random.nextFloat() * 2f - 1f,
-                        radius = radius
+                        y = Random.nextFloat() * 400f + 150f,
+                        radius = halfSize
                     )
                 )
             }
@@ -137,47 +237,25 @@ class GravityLauncherView(context: Context) : View(context) {
             post {
                 apps.clear()
                 apps.addAll(loaded.sortedBy { it.label.lowercase() })
-                if (isAquariumMode) {
-                    startAquarium()
-                } else {
-                    arrangeInGrid()
-                }
+                arrangeInGrid()
                 invalidate()
             }
         }.start()
     }
 
-    fun startAquarium() {
-        if (apps.isEmpty()) return
-        isAquariumMode = true
-        val w = if (width > 0) width.toFloat() else 1080f
-        val h = if (height > 0) height.toFloat() else 1920f
-
-        apps.forEachIndexed { i, app ->
-            app.x = Random.nextFloat() * max(100f, w - app.radius * 4f) + app.radius * 2f
-            app.y = Random.nextFloat() * max(150f, h - topInset - bottomInset - app.radius * 5f) + topInset + app.radius * 2f
-            val dir = if (i % 2 == 0) 1f else -1f
-            app.vx = dir * (Random.nextFloat() * 1.8f + 0.8f)
-            app.vy = Random.nextFloat() * 1.2f - 0.6f
-            app.angle = if (dir > 0f) 0f else 180f
-            app.vAngle = 0f
-            app.isDragged = false
-        }
-    }
-
     fun arrangeInGrid() {
         if (width == 0 || apps.isEmpty()) return
-        val r = apps.first().radius
-        val spacing = r * 2.45f
-        val cols = max(4, ((width - spacing) / spacing).toInt())
-        val startX = (width - (cols - 1) * spacing) / 2f
-        val startY = topInset + r * 2.2f
+        val half = apps.first().radius
+        val step = half * 2.45f
+        val cols = max(4, ((width - step) / step).toInt())
+        val startX = (width - (cols - 1) * step) / 2f
+        val startY = topInset + half * 2.2f
 
         apps.forEachIndexed { index, app ->
             val col = index % cols
             val row = index / cols
-            app.x = startX + col * spacing
-            app.y = startY + row * spacing
+            app.x = startX + col * step
+            app.y = startY + row * step
             app.vx = 0f
             app.vy = 0f
             app.angle = 0f
@@ -185,7 +263,7 @@ class GravityLauncherView(context: Context) : View(context) {
         }
     }
 
-    private fun createCircularIcon(drawable: Drawable, size: Int): Bitmap {
+    private fun createRoundedSquareIcon(drawable: Drawable, size: Int): Bitmap {
         val raw = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val rawCanvas = Canvas(raw)
         drawable.setBounds(0, 0, size, size)
@@ -194,14 +272,23 @@ class GravityLauncherView(context: Context) : View(context) {
         val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val radius = size / 2f
+        val cornerRadius = size * 0.22f
 
-        paint.color = Color.argb(230, 18, 36, 54)
-        canvas.drawCircle(radius, radius, radius, paint)
+        paint.color = Color.argb(235, 28, 32, 44)
+        canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), cornerRadius, cornerRadius, paint)
 
         val shader = BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         paint.shader = shader
-        canvas.drawCircle(radius, radius, radius * 0.90f, paint)
+        val inset = size * 0.04f
+        canvas.drawRoundRect(
+            inset,
+            inset,
+            size - inset,
+            size - inset,
+            cornerRadius * 0.9f,
+            cornerRadius * 0.9f,
+            paint
+        )
 
         return output
     }
@@ -209,25 +296,33 @@ class GravityLauncherView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
-        animTime += 0.08f
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), waterTintPaint)
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgDimPaint)
 
         stepPhysics()
 
-        for ((index, app) in apps.withIndex()) {
-            drawFishApp(canvas, app, index)
+        for (app in apps) {
+            val half = app.radius
+            val cornerRadius = half * 0.44f
+
+            canvas.save()
+            canvas.translate(app.x, app.y)
+
+            shadowRect.set(-half + 4f, -half + 7f, half + 4f, half + 7f)
+            canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
+
+            canvas.drawBitmap(app.iconBitmap, -half, -half, bitmapPaint)
+
+            squareRect.set(-half + 1.5f, -half + 1.5f, half - 1.5f, half - 1.5f)
+            canvas.drawRoundRect(squareRect, cornerRadius, cornerRadius, borderPaint)
+
+            canvas.restore()
         }
 
         if (apps.isNotEmpty()) {
-            val hint = if (isAquariumMode) {
-                "Двойной тап — сетка"
-            } else {
-                "Двойной тап — аквариум с рыбками"
-            }
             canvas.drawText(
-                hint,
+                "Двойной тап — собрать в сетку",
                 width / 2f,
-                height - bottomInset - 26f,
+                height - bottomInset - 28f,
                 hintPaint
             )
         }
@@ -235,121 +330,73 @@ class GravityLauncherView(context: Context) : View(context) {
         postInvalidateOnAnimation()
     }
 
-    private fun drawFishApp(canvas: Canvas, app: AppItem, index: Int) {
-        val speed = hypot(app.vx, app.vy)
-        val targetAngle = if (isAquariumMode && speed > 0.25f) {
-            Math.toDegrees(atan2(app.vy.toDouble(), app.vx.toDouble())).toFloat()
-        } else {
-            0f
-        }
-
-        // Плавный разворот без резких скачков
-        val diff = ((targetAngle - app.angle + 540f) % 360f) - 180f
-        app.angle = (app.angle + diff * 0.12f) % 360f
-
-        val bodyRx = app.radius * 1.25f
-        val bodyRy = app.radius * 1.04f
-
-        canvas.save()
-        canvas.translate(app.x, app.y)
-
-        // Мягкая тень в воде
-        canvas.drawCircle(3f, 7f, app.radius * 0.92f, shadowPaint)
-
-        // Поворачиваем корпус и хвост по направлению плавания
-        canvas.save()
-        canvas.rotate(app.angle)
-
-        // Виляющий хвостик слева (в локальных координатах «нос» направлен в +X)
-        val wag = sin(animTime * 2.2f + index * 0.9f) * (app.radius * 0.24f)
-        tailPath.reset()
-        tailPath.moveTo(-bodyRx * 0.85f, 0f)
-        tailPath.lineTo(-bodyRx * 1.45f, -bodyRy * 0.58f + wag)
-        tailPath.lineTo(-bodyRx * 1.28f, wag * 0.4f)
-        tailPath.lineTo(-bodyRx * 1.45f, bodyRy * 0.58f + wag)
-        tailPath.close()
-        canvas.drawPath(tailPath, fishBodyPaint)
-        canvas.drawPath(tailPath, fishOutlinePaint)
-
-        // Овальное «туловище» рыбки
-        fishPath.reset()
-        bodyRect.set(-bodyRx, -bodyRy, bodyRx, bodyRy)
-        fishPath.addOval(bodyRect, Path.Direction.CW)
-        canvas.drawPath(fishPath, fishBodyPaint)
-        canvas.drawPath(fishPath, fishOutlinePaint)
-
-        canvas.restore()
-
-        // Саму иконку приложения рисуем прямо, чтобы значок легко читался
-        canvas.drawBitmap(app.iconBitmap, -app.radius, -app.radius, bitmapPaint)
-
-        canvas.restore()
-    }
-
     private fun stepPhysics() {
         if (width == 0 || height == 0 || apps.isEmpty()) return
 
-        val alpha = 0.12f
+        val alpha = 0.14f
         gx += (targetGx - gx) * alpha
         gy += (targetGy - gy) * alpha
 
+        val damping = 0.92f
+        val bounce = 0.16f
+        val gravityScale = 0.045f
         val minX = 0f
         val maxX = width.toFloat()
         val minY = topInset
-        val maxY = height.toFloat() - bottomInset - 56f
+        val maxY = height.toFloat() - bottomInset - 60f
 
-        for ((index, app) in apps.withIndex()) {
+        for (app in apps) {
             if (app.isDragged) continue
 
-            if (isAquariumMode) {
-                // Лёгкое «плавание» рыбки + влияние наклона телефона
-                val swimImpulseX = cos(animTime * 0.55f + index * 1.3f) * 0.04f
-                val swimImpulseY = sin(animTime * 0.7f + index * 1.7f) * 0.035f
+            app.vx = ((app.vx + gx * gravityScale) * damping).coerceIn(-maxSpeed, maxSpeed)
+            app.vy = ((app.vy + gy * gravityScale) * damping).coerceIn(-maxSpeed, maxSpeed)
 
-                app.vx = ((app.vx + gx * 0.04f + swimImpulseX) * 0.975f).coerceIn(-maxSpeed, maxSpeed)
-                app.vy = ((app.vy + gy * 0.04f + swimImpulseY) * 0.975f).coerceIn(-maxSpeed, maxSpeed)
-
-                // Не даём рыбкам совсем замирать на месте
-                if (hypot(app.vx, app.vy) < 0.7f) {
-                    val fallbackDir = if (index % 2 == 0) 1f else -1f
-                    app.vx += fallbackDir * 0.12f
-                }
-            } else {
-                app.vx *= 0.85f
-                app.vy *= 0.85f
-                if (abs(app.vx) < 0.1f) app.vx = 0f
-                if (abs(app.vy) < 0.1f) app.vy = 0f
-            }
+            if (abs(app.vx) < 0.08f && abs(gx) < 0.6f) app.vx = 0f
+            if (abs(app.vy) < 0.08f && abs(gy) < 0.6f) app.vy = 0f
 
             app.x += app.vx
             app.y += app.vy
+            app.angle = 0f
+            app.vAngle = 0f
 
-            val marginX = app.radius * 1.35f
-            val marginY = app.radius * 1.15f
-
-            if (app.x - marginX < minX) {
-                app.x = minX + marginX
-                if (abs(app.vx) > 5f) triggerMicroHaptic(abs(app.vx))
-                app.vx = abs(app.vx) * 0.85f + 0.5f
-            } else if (app.x + marginX > maxX) {
-                app.x = maxX - marginX
-                if (abs(app.vx) > 5f) triggerMicroHaptic(abs(app.vx))
-                app.vx = -abs(app.vx) * 0.85f - 0.5f
+            if (app.x - app.radius < minX) {
+                app.x = minX + app.radius
+                val impact = abs(app.vx)
+                if (impact > 4f) {
+                    triggerMicroHaptic(impact)
+                    playBumpSound(impact)
+                }
+                app.vx = if (impact < 0.8f) 0f else -app.vx * bounce
+            } else if (app.x + app.radius > maxX) {
+                app.x = maxX - app.radius
+                val impact = abs(app.vx)
+                if (impact > 4f) {
+                    triggerMicroHaptic(impact)
+                    playBumpSound(impact)
+                }
+                app.vx = if (impact < 0.8f) 0f else -app.vx * bounce
             }
 
-            if (app.y - marginY < minY) {
-                app.y = minY + marginY
-                if (abs(app.vy) > 5f) triggerMicroHaptic(abs(app.vy))
-                app.vy = abs(app.vy) * 0.85f + 0.35f
-            } else if (app.y + marginY > maxY) {
-                app.y = maxY - marginY
-                if (abs(app.vy) > 5f) triggerMicroHaptic(abs(app.vy))
-                app.vy = -abs(app.vy) * 0.85f - 0.35f
+            if (app.y - app.radius < minY) {
+                app.y = minY + app.radius
+                val impact = abs(app.vy)
+                if (impact > 4f) {
+                    triggerMicroHaptic(impact)
+                    playBumpSound(impact)
+                }
+                app.vy = if (impact < 0.8f) 0f else -app.vy * bounce
+            } else if (app.y + app.radius > maxY) {
+                app.y = maxY - app.radius
+                val impact = abs(app.vy)
+                if (impact > 4f) {
+                    triggerMicroHaptic(impact)
+                    playBumpSound(impact)
+                }
+                app.vy = if (impact < 0.8f) 0f else -app.vy * bounce
             }
         }
 
-        // Мягкое расхождение рыбок при встрече, чтобы не наезжали друг на друга
-        repeat(4) {
+        repeat(6) {
             for (i in 0 until apps.size) {
                 val a = apps[i]
                 for (j in i + 1 until apps.size) {
@@ -357,31 +404,47 @@ class GravityLauncherView(context: Context) : View(context) {
                     val dx = b.x - a.x
                     val dy = b.y - a.y
                     val distSq = dx * dx + dy * dy
-                    val minDist = a.radius + b.radius + 14f
+                    val minDist = (a.radius + b.radius) * 1.04f
 
                     if (distSq < minDist * minDist && distSq > 0.001f) {
                         val dist = sqrt(distSq)
                         val nx = dx / dist
                         val ny = dy / dist
-                        val overlap = (minDist - dist) * 0.35f
+                        val overlap = minDist - dist
+
+                        val slop = 0.5f
+                        val correction = max(0f, overlap - slop) * 0.4f
+                        val moveX = nx * correction
+                        val moveY = ny * correction
 
                         if (!a.isDragged) {
-                            a.x -= nx * overlap
-                            a.y -= ny * overlap
+                            a.x -= moveX
+                            a.y -= moveY
                         }
                         if (!b.isDragged) {
-                            b.x += nx * overlap
-                            b.y += ny * overlap
+                            b.x += moveX
+                            b.y += moveY
                         }
 
-                        if (isAquariumMode) {
+                        val rvx = b.vx - a.vx
+                        val rvy = b.vy - a.vy
+                        val velAlongNormal = rvx * nx + rvy * ny
+
+                        if (velAlongNormal < 0f) {
+                            val impactSpeed = abs(velAlongNormal)
+                            if (impactSpeed > 8f) {
+                                playBumpSound(impactSpeed)
+                            }
+                            val effectiveBounce = if (impactSpeed < 1.2f) 0f else bounce
+                            val impulse = -(1f + effectiveBounce) * velAlongNormal * 0.5f
+
                             if (!a.isDragged) {
-                                a.vx = (a.vx - nx * 0.25f).coerceIn(-maxSpeed, maxSpeed)
-                                a.vy = (a.vy - ny * 0.25f).coerceIn(-maxSpeed, maxSpeed)
+                                a.vx = (a.vx - impulse * nx).coerceIn(-maxSpeed, maxSpeed)
+                                a.vy = (a.vy - impulse * ny).coerceIn(-maxSpeed, maxSpeed)
                             }
                             if (!b.isDragged) {
-                                b.vx = (b.vx + nx * 0.25f).coerceIn(-maxSpeed, maxSpeed)
-                                b.vy = (b.vy + ny * 0.25f).coerceIn(-maxSpeed, maxSpeed)
+                                b.vx = (b.vx + impulse * nx).coerceIn(-maxSpeed, maxSpeed)
+                                b.vy = (b.vy + impulse * ny).coerceIn(-maxSpeed, maxSpeed)
                             }
                         }
                     }
@@ -392,7 +455,7 @@ class GravityLauncherView(context: Context) : View(context) {
 
     private fun triggerMicroHaptic(speed: Float) {
         val now = System.currentTimeMillis()
-        if (speed > 10f && now - lastHapticTime > 100L) {
+        if (speed > 12f && now - lastHapticTime > 90L) {
             lastHapticTime = now
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         }
@@ -410,12 +473,14 @@ class GravityLauncherView(context: Context) : View(context) {
                 isDraggingMoved = false
 
                 draggedApp = apps.asReversed().firstOrNull { app ->
-                    hypot(event.x - app.x, event.y - app.y) <= app.radius * 1.25f
+                    abs(event.x - app.x) <= app.radius * 1.15f &&
+                        abs(event.y - app.y) <= app.radius * 1.15f
                 }
                 draggedApp?.apply {
                     isDragged = true
                     vx = 0f
                     vy = 0f
+                    vAngle = 0f
                     apps.remove(this)
                     apps.add(this)
                 }
@@ -431,8 +496,8 @@ class GravityLauncherView(context: Context) : View(context) {
                     }
                     app.x = event.x
                     app.y = event.y
-                    app.vx = (dx * 0.6f).coerceIn(-maxSpeed, maxSpeed)
-                    app.vy = (dy * 0.6f).coerceIn(-maxSpeed, maxSpeed)
+                    app.vx = (dx * 0.5f).coerceIn(-maxSpeed, maxSpeed)
+                    app.vy = (dy * 0.5f).coerceIn(-maxSpeed, maxSpeed)
                     lastTouchX = event.x
                     lastTouchY = event.y
                 }
