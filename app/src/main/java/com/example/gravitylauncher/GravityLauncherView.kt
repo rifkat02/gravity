@@ -2,11 +2,12 @@ package com.example.gravitylauncher
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.media.AudioAttributes
-import android.media.AudioFormat
 import android.media.SoundPool
+import android.provider.Settings
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -28,7 +29,7 @@ class GravityLauncherView(context: Context) : View(context) {
     private var targetGx = 0f
     private var targetGy = 9.8f
 
-    private val maxSpeed = 20f
+    private val maxSpeed = 22f
     private val soundEnabled = true
 
     private var topInset = 0f
@@ -48,6 +49,12 @@ class GravityLauncherView(context: Context) : View(context) {
     private var bumpSoundId = 0
     private var snapSoundId = 0
 
+    // Состояние баннера выбора лаунчера по умолчанию
+    private var showDefaultPrompt = false
+    private val chooseButtonRect = RectF()
+    private val dismissButtonRect = RectF()
+    private val bannerRect = RectF()
+
     private val bgDimPaint = Paint().apply {
         color = Color.argb(105, 12, 16, 26)
     }
@@ -66,7 +73,43 @@ class GravityLauncherView(context: Context) : View(context) {
 
     private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(165, 255, 255, 255)
-        textSize = 34f
+        textSize = 32f
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val bannerBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 24, 31, 48)
+    }
+
+    private val bannerBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.argb(120, 125, 175, 255)
+    }
+
+    private val bannerTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 36f
+        isFakeBoldText = true
+    }
+
+    private val bannerSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(205, 200, 215, 240)
+        textSize = 28f
+    }
+
+    private val chooseBtnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(66, 133, 244)
+    }
+
+    private val dismissBtnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(90, 255, 255, 255)
+    }
+
+    private val btnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 30f
+        isFakeBoldText = true
         textAlign = Paint.Align.CENTER
     }
 
@@ -87,6 +130,50 @@ class GravityLauncherView(context: Context) : View(context) {
 
     init {
         initSounds()
+    }
+
+    fun refreshDefaultLauncherState() {
+        showDefaultPrompt = !isDefaultLauncher()
+        invalidate()
+    }
+
+    private fun isDefaultLauncher(): Boolean {
+        val testIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+        }
+        val resolveInfo = context.packageManager.resolveActivity(
+            testIntent,
+            PackageManager.MATCH_DEFAULT_ONLY
+        )
+        val defaultPkg = resolveInfo?.activityInfo?.packageName
+        return defaultPkg == context.packageName
+    }
+
+    private fun openDefaultLauncherSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            val fallback = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_HOME)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(fallback)
+        }
+    }
+
+    fun shakeApps() {
+        if (apps.isEmpty()) return
+        for (app in apps) {
+            if (app.isDragged) continue
+            app.vx = (app.vx + Random.nextFloat() * 14f - 7f).coerceIn(-maxSpeed, maxSpeed)
+            app.vy = (app.vy - Random.nextFloat() * 11f - 3f).coerceIn(-maxSpeed, maxSpeed)
+        }
+        playSnapSound()
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        invalidate()
     }
 
     private fun initSounds() {
@@ -126,9 +213,10 @@ class GravityLauncherView(context: Context) : View(context) {
         for (i in 0 until numSamples) {
             val progress = i.toDouble() / numSamples
             val freq = startFreq + (endFreq - startFreq) * progress
-            val envelope = sin(PI * progress) // плавная атака и затухание без щелчков
+            val envelope = sin(PI * progress)
             val sample = sin(2.0 * PI * freq * i / sampleRate) * envelope * volume
-            val pcmValue = (sample * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val pcmValue = (sample * Short.MAX_VALUE).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
 
             pcmData[i * 2] = (pcmValue.toInt() and 0xff).toByte()
             pcmData[i * 2 + 1] = ((pcmValue.toInt() shr 8) and 0xff).toByte()
@@ -151,7 +239,7 @@ class GravityLauncherView(context: Context) : View(context) {
         header.put("WAVE".toByteArray(Charsets.US_ASCII))
         header.put("fmt ".toByteArray(Charsets.US_ASCII))
         header.putInt(16)
-        header.putShort(1) // PCM
+        header.putShort(1)
         header.putShort(channels.toShort())
         header.putInt(sampleRate)
         header.putInt(byteRate)
@@ -249,7 +337,7 @@ class GravityLauncherView(context: Context) : View(context) {
         val step = half * 2.45f
         val cols = max(4, ((width - step) / step).toInt())
         val startX = (width - (cols - 1) * step) / 2f
-        val startY = topInset + half * 2.2f
+        val startY = topInset + half * 2.4f
 
         apps.forEachIndexed { index, app ->
             val col = index % cols
@@ -318,9 +406,13 @@ class GravityLauncherView(context: Context) : View(context) {
             canvas.restore()
         }
 
+        if (showDefaultPrompt && width > 0) {
+            drawDefaultLauncherBanner(canvas)
+        }
+
         if (apps.isNotEmpty()) {
             canvas.drawText(
-                "Двойной тап — собрать в сетку",
+                "Встряхни — перемешать · Двойной тап — сетка",
                 width / 2f,
                 height - bottomInset - 28f,
                 hintPaint
@@ -328,6 +420,37 @@ class GravityLauncherView(context: Context) : View(context) {
         }
 
         postInvalidateOnAnimation()
+    }
+
+    private fun drawDefaultLauncherBanner(canvas: Canvas) {
+        val margin = 28f
+        val left = margin
+        val right = width - margin
+        val top = topInset + 18f
+        val bannerHeight = 176f
+        val bottom = top + bannerHeight
+
+        bannerRect.set(left, top, right, bottom)
+        canvas.drawRoundRect(bannerRect, 28f, 28f, bannerBgPaint)
+        canvas.drawRoundRect(bannerRect, 28f, 28f, bannerBorderPaint)
+
+        canvas.drawText("Gravity Launcher", left + 26f, top + 52f, bannerTitlePaint)
+        canvas.drawText("Назначить домашним экраном по умолчанию?", left + 26f, top + 92f, bannerSubPaint)
+
+        val btnTop = top + 112f
+        val btnBottom = bottom - 18f
+        val dismissW = 150f
+        val chooseW = 190f
+
+        dismissButtonRect.set(right - dismissW - chooseW - 42f, btnTop, right - chooseW - 42f, btnBottom)
+        chooseButtonRect.set(right - chooseW - 26f, btnTop, right - 26f, btnBottom)
+
+        canvas.drawRoundRect(dismissButtonRect, 18f, 18f, dismissBtnPaint)
+        canvas.drawRoundRect(chooseButtonRect, 18f, 18f, chooseBtnPaint)
+
+        val textY = btnTop + (btnBottom - btnTop) / 2f + 10f
+        canvas.drawText("Скрыть", dismissButtonRect.centerX(), textY, btnTextPaint)
+        canvas.drawText("Выбрать", chooseButtonRect.centerX(), textY, btnTextPaint)
     }
 
     private fun stepPhysics() {
@@ -462,6 +585,18 @@ class GravityLauncherView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && showDefaultPrompt) {
+            if (chooseButtonRect.contains(event.x, event.y)) {
+                openDefaultLauncherSettings()
+                return true
+            }
+            if (dismissButtonRect.contains(event.x, event.y)) {
+                showDefaultPrompt = false
+                invalidate()
+                return true
+            }
+        }
+
         gestureDetector.onTouchEvent(event)
 
         when (event.actionMasked) {
