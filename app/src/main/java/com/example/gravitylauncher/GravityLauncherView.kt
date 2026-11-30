@@ -14,10 +14,14 @@ import kotlin.random.Random
 class GravityLauncherView(context: Context) : View(context) {
 
     private val apps = mutableListOf<AppItem>()
+
+    // Сглаженный вектор гравитации (экранные координаты: +X вправо, +Y вниз)
     private var gx = 0f
     private var gy = 9.8f
+    private var targetGx = 0f
+    private var targetGy = 9.8f
 
-    private val maxSpeed = 24f
+    private val maxSpeed = 20f
 
     private var topInset = 0f
     private var bottomInset = 0f
@@ -70,8 +74,18 @@ class GravityLauncherView(context: Context) : View(context) {
     }
 
     fun updateGravity(sensorX: Float, sensorY: Float) {
-        gx = (-sensorX * 0.9f).coerceIn(-12f, 12f)
-        gy = (sensorY * 0.9f).coerceIn(-12f, 12f)
+        // На экране вертикально удерживаемого телефона:
+        // при наклоне вправо sensorX отрицательный -> тянем вправо (+X)
+        // в вертикальном положении sensorY ~ +9.8 -> тянем вниз (+Y)
+        var nx = -sensorX
+        var ny = sensorY
+
+        // Убираем микро-шум вокруг нуля
+        if (abs(nx) < 0.25f) nx = 0f
+        if (abs(ny) < 0.25f) ny = 0f
+
+        targetGx = nx.coerceIn(-12f, 12f)
+        targetGy = ny.coerceIn(-12f, 12f)
     }
 
     fun loadInstalledApps() {
@@ -190,8 +204,14 @@ class GravityLauncherView(context: Context) : View(context) {
     private fun stepPhysics() {
         if (width == 0 || height == 0) return
 
-        val damping = 0.955f
-        val bounce = 0.3f
+        // Плавное сглаживание вектора гравитации (убирает дрожание датчика)
+        val alpha = 0.14f
+        gx += (targetGx - gx) * alpha
+        gy += (targetGy - gy) * alpha
+
+        val damping = 0.92f
+        val bounce = 0.18f
+        val gravityScale = 0.045f
         val minX = 0f
         val maxX = width.toFloat()
         val minY = topInset
@@ -200,8 +220,12 @@ class GravityLauncherView(context: Context) : View(context) {
         for (app in apps) {
             if (app.isDragged) continue
 
-            app.vx = ((app.vx + gx * 0.22f) * damping).coerceIn(-maxSpeed, maxSpeed)
-            app.vy = ((app.vy + gy * 0.22f) * damping).coerceIn(-maxSpeed, maxSpeed)
+            app.vx = ((app.vx + gx * gravityScale) * damping).coerceIn(-maxSpeed, maxSpeed)
+            app.vy = ((app.vy + gy * gravityScale) * damping).coerceIn(-maxSpeed, maxSpeed)
+
+            // Гасим микро-дрожание, когда иконка почти остановилась
+            if (abs(app.vx) < 0.08f && abs(gx) < 0.6f) app.vx = 0f
+            if (abs(app.vy) < 0.08f && abs(gy) < 0.6f) app.vy = 0f
 
             app.x += app.vx
             app.y += app.vy
@@ -210,26 +234,27 @@ class GravityLauncherView(context: Context) : View(context) {
 
             if (app.x - app.radius < minX) {
                 app.x = minX + app.radius
-                triggerMicroHaptic(abs(app.vx))
-                app.vx = -app.vx * bounce
+                if (abs(app.vx) > 4f) triggerMicroHaptic(abs(app.vx))
+                app.vx = if (abs(app.vx) < 0.8f) 0f else -app.vx * bounce
             } else if (app.x + app.radius > maxX) {
                 app.x = maxX - app.radius
-                triggerMicroHaptic(abs(app.vx))
-                app.vx = -app.vx * bounce
+                if (abs(app.vx) > 4f) triggerMicroHaptic(abs(app.vx))
+                app.vx = if (abs(app.vx) < 0.8f) 0f else -app.vx * bounce
             }
 
             if (app.y - app.radius < minY) {
                 app.y = minY + app.radius
-                triggerMicroHaptic(abs(app.vy))
-                app.vy = -app.vy * bounce
+                if (abs(app.vy) > 4f) triggerMicroHaptic(abs(app.vy))
+                app.vy = if (abs(app.vy) < 0.8f) 0f else -app.vy * bounce
             } else if (app.y + app.radius > maxY) {
                 app.y = maxY - app.radius
-                triggerMicroHaptic(abs(app.vy))
-                app.vy = -app.vy * bounce
+                if (abs(app.vy) > 4f) triggerMicroHaptic(abs(app.vy))
+                app.vy = if (abs(app.vy) < 0.8f) 0f else -app.vy * bounce
             }
         }
 
-        repeat(3) {
+        // 6 итераций для устойчивой плотной кучи без «кипения» и провалов
+        repeat(6) {
             for (i in 0 until apps.size) {
                 val a = apps[i]
                 for (j in i + 1 until apps.size) {
@@ -237,7 +262,7 @@ class GravityLauncherView(context: Context) : View(context) {
                     val dx = b.x - a.x
                     val dy = b.y - a.y
                     val distSq = dx * dx + dy * dy
-                    val minDist = a.radius + b.radius + 4f
+                    val minDist = a.radius + b.radius + 3f
 
                     if (distSq < minDist * minDist && distSq > 0.001f) {
                         val dist = sqrt(distSq)
@@ -245,8 +270,11 @@ class GravityLauncherView(context: Context) : View(context) {
                         val ny = dy / dist
                         val overlap = minDist - dist
 
-                        val moveX = nx * overlap * 0.5f
-                        val moveY = ny * overlap * 0.5f
+                        // Позиционная коррекция с мягким коэффициентом снижает дрожание в стопке
+                        val slop = 0.5f
+                        val correction = max(0f, overlap - slop) * 0.4f
+                        val moveX = nx * correction
+                        val moveY = ny * correction
 
                         if (!a.isDragged) {
                             a.x -= moveX
@@ -261,8 +289,10 @@ class GravityLauncherView(context: Context) : View(context) {
                         val rvy = b.vy - a.vy
                         val velAlongNormal = rvx * nx + rvy * ny
 
-                        if (velAlongNormal < 0) {
-                            val impulse = -(1f + bounce) * velAlongNormal * 0.5f
+                        if (velAlongNormal < 0f) {
+                            val effectiveBounce = if (abs(velAlongNormal) < 1.2f) 0f else bounce
+                            val impulse = -(1f + effectiveBounce) * velAlongNormal * 0.5f
+
                             if (!a.isDragged) {
                                 a.vx = (a.vx - impulse * nx).coerceIn(-maxSpeed, maxSpeed)
                                 a.vy = (a.vy - impulse * ny).coerceIn(-maxSpeed, maxSpeed)
@@ -280,7 +310,7 @@ class GravityLauncherView(context: Context) : View(context) {
 
     private fun triggerMicroHaptic(speed: Float) {
         val now = System.currentTimeMillis()
-        if (speed > 14f && now - lastHapticTime > 70L) {
+        if (speed > 12f && now - lastHapticTime > 90L) {
             lastHapticTime = now
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         }
@@ -320,8 +350,8 @@ class GravityLauncherView(context: Context) : View(context) {
                     }
                     app.x = event.x
                     app.y = event.y
-                    app.vx = (dx * 0.6f).coerceIn(-maxSpeed, maxSpeed)
-                    app.vy = (dy * 0.6f).coerceIn(-maxSpeed, maxSpeed)
+                    app.vx = (dx * 0.5f).coerceIn(-maxSpeed, maxSpeed)
+                    app.vy = (dy * 0.5f).coerceIn(-maxSpeed, maxSpeed)
                     lastTouchX = event.x
                     lastTouchY = event.y
                 }
