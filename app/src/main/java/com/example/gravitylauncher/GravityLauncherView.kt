@@ -56,15 +56,13 @@ class GravityLauncherView(context: Context) : View(context) {
     private var topInset = 0f
     private var bottomInset = 0f
 
-    // Игровой режим в стиле Angry Birds
+    // Игровой режим в стиле Angry Birds (без запуска приложений)
     private var isGameMode = false
     private var slingshotApp: AppItem? = null
     private var isAiming = false
     private var aimCurrentX = 0f
     private var aimCurrentY = 0f
     private var hitCount = 0
-    private var pendingLaunchPackage: String? = null
-    private var pendingLaunchTime = 0L
 
     private val gameToggleRect = RectF()
 
@@ -74,15 +72,15 @@ class GravityLauncherView(context: Context) : View(context) {
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var isDraggingMoved = false
-    private var longPressTriggered = false
 
     private var lastHapticTime = 0L
-    private var lastSoundTime = 0L
+    private var lastBumpSoundTime = 0L
 
     private var soundPool: SoundPool? = null
+    private var launchSoundId = 0
     private var bumpSoundId = 0
-    private var snapSoundId = 0
     private var popSoundId = 0
+    private var snapSoundId = 0
 
     // Баннер выбора лаунчера по умолчанию
     private var showDefaultPrompt = false
@@ -90,27 +88,8 @@ class GravityLauncherView(context: Context) : View(context) {
     private val dismissButtonRect = RectF()
     private val bannerRect = RectF()
 
-    // Прямоугольник отдельного окна для гравитации выбранных приложений
-    private val gravityWindowRect = RectF()
-
     private val bgDimPaint = Paint().apply {
         color = Color.argb(105, 12, 16, 26)
-    }
-
-    private val windowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(75, 45, 95, 165)
-    }
-
-    private val windowStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 3f
-        color = Color.argb(185, 130, 190, 255)
-    }
-
-    private val windowHeaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(215, 220, 238, 255)
-        textSize = 28f
-        isFakeBoldText = true
     }
 
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -121,12 +100,6 @@ class GravityLauncherView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeWidth = 2.5f
         color = Color.argb(115, 255, 255, 255)
-    }
-
-    private val windowAppBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 3f
-        color = Color.argb(220, 125, 200, 255)
     }
 
     private val slingshotBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -221,24 +194,12 @@ class GravityLauncherView(context: Context) : View(context) {
                 return true
             }
             if (draggedApp == null) {
-                arrangeGridAppsOnly()
+                arrangeInGrid()
                 playSnapSound()
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 return true
             }
             return false
-        }
-
-        override fun onLongPress(e: MotionEvent) {
-            if (isGameMode || isDraggingMoved) return
-            val target = apps.asReversed().firstOrNull { app ->
-                abs(e.x - app.x) <= app.radius * 1.15f &&
-                    abs(e.y - app.y) <= app.radius * 1.15f
-            } ?: return
-
-            longPressTriggered = true
-            draggedApp = null
-            toggleAppWindow(target)
         }
     })
 
@@ -249,11 +210,10 @@ class GravityLauncherView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         updateGameToggleRect()
-        updateGravityWindowBounds()
         if (isGameMode) {
             setupGameFormation()
         } else {
-            arrangeGridAppsOnly()
+            arrangeInGrid()
         }
     }
 
@@ -268,7 +228,6 @@ class GravityLauncherView(context: Context) : View(context) {
         isAiming = false
         slingshotApp = null
         draggedApp = null
-        pendingLaunchPackage = null
         hitCount = 0
         particles.clear()
         shockwaves.clear()
@@ -281,7 +240,7 @@ class GravityLauncherView(context: Context) : View(context) {
                 it.vy = 0f
                 it.isDragged = false
             }
-            arrangeGridAppsOnly()
+            arrangeInGrid()
         }
         playSnapSound()
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -306,7 +265,6 @@ class GravityLauncherView(context: Context) : View(context) {
         val half = shooter.radius
         val step = half * 2.45f
         val cols = max(3, min(5, ((width * 0.72f) / step).toInt()))
-        val rows = ceil(targets.size / cols.toFloat()).toInt()
         val startX = (width - (cols - 1) * step) / 2f
         val startY = max(topInset + 120f, height * 0.20f)
 
@@ -320,43 +278,12 @@ class GravityLauncherView(context: Context) : View(context) {
             app.isDragged = false
         }
 
-        // Остальные приложения убираем за пределы экрана на время раунда
         apps.drop(1 + targets.size).forEach { app ->
             app.x = -app.radius * 5f
             app.y = -app.radius * 5f
             app.vx = 0f
             app.vy = 0f
         }
-    }
-
-    private fun updateGravityWindowBounds() {
-        if (width == 0 || height == 0) return
-        val marginX = 28f
-        val top = max(topInset + 22f, height * 0.50f)
-        val bottom = height - bottomInset - 86f
-        gravityWindowRect.set(marginX, top, width - marginX, max(top + 220f, bottom))
-    }
-
-    private fun toggleAppWindow(app: AppItem) {
-        if (!app.inWindow) {
-            app.inWindow = true
-            app.isDragged = false
-            updateGravityWindowBounds()
-            val pad = app.radius + 14f
-            app.x = gravityWindowRect.centerX() + Random.nextFloat() * 80f - 40f
-            app.y = (gravityWindowRect.top + pad + 24f).coerceAtMost(gravityWindowRect.bottom - pad)
-            app.vx = Random.nextFloat() * 4f - 2f
-            app.vy = 2f
-        } else {
-            app.inWindow = false
-            app.isDragged = false
-            app.vx = 0f
-            app.vy = 0f
-            arrangeGridAppsOnly()
-        }
-        playSnapSound()
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        invalidate()
     }
 
     fun refreshDefaultLauncherState() {
@@ -396,11 +323,10 @@ class GravityLauncherView(context: Context) : View(context) {
             playSnapSound()
             return
         }
-        val windowApps = apps.filter { it.inWindow && !it.isDragged }
-        if (windowApps.isEmpty()) return
-        for (app in windowApps) {
-            app.vx = (app.vx + Random.nextFloat() * 12f - 6f).coerceIn(-maxSpeed, maxSpeed)
-            app.vy = (app.vy - Random.nextFloat() * 10f - 2.5f).coerceIn(-maxSpeed, maxSpeed)
+        for (app in apps) {
+            if (app.isDragged) continue
+            app.vx = (app.vx + Random.nextFloat() * 14f - 7f).coerceIn(-maxSpeed, maxSpeed)
+            app.vy = (app.vy - Random.nextFloat() * 11f - 3f).coerceIn(-maxSpeed, maxSpeed)
         }
         playSnapSound()
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -420,13 +346,15 @@ class GravityLauncherView(context: Context) : View(context) {
                 .setAudioAttributes(attrs)
                 .build()
 
-            val bumpFile = writeToneWavToCache("gravity_bump.wav", 24, 155.0, 68.0, 0.22)
+            val launchFile = writeToneWavToCache("gravity_launch.wav", 65, 210.0, 580.0, 0.28)
+            val bumpFile = writeToneWavToCache("gravity_bump.wav", 24, 155.0, 68.0, 0.24)
+            val popFile = writeToneWavToCache("gravity_pop.wav", 90, 290.0, 55.0, 0.38)
             val snapFile = writeToneWavToCache("gravity_snap.wav", 42, 340.0, 520.0, 0.18)
-            val popFile = writeToneWavToCache("gravity_pop.wav", 75, 260.0, 65.0, 0.35)
 
+            launchSoundId = soundPool?.load(launchFile.absolutePath, 1) ?: 0
             bumpSoundId = soundPool?.load(bumpFile.absolutePath, 1) ?: 0
-            snapSoundId = soundPool?.load(snapFile.absolutePath, 1) ?: 0
             popSoundId = soundPool?.load(popFile.absolutePath, 1) ?: 0
+            snapSoundId = soundPool?.load(snapFile.absolutePath, 1) ?: 0
         } catch (_: Exception) {
             soundPool = null
         }
@@ -486,26 +414,29 @@ class GravityLauncherView(context: Context) : View(context) {
         return out.toByteArray()
     }
 
+    private fun playLaunchSound() {
+        if (!soundEnabled || launchSoundId == 0) return
+        soundPool?.play(launchSoundId, 0.7f, 0.7f, 2, 0, 1.05f)
+    }
+
     private fun playBumpSound(speed: Float) {
         if (!soundEnabled || bumpSoundId == 0) return
         val now = System.currentTimeMillis()
-        if (speed > 7f && now - lastSoundTime > 85L) {
-            lastSoundTime = now
-            val vol = ((speed - 6f) / 16f).coerceIn(0.15f, 0.75f)
+        if (speed > 4.5f && now - lastBumpSoundTime > 75L) {
+            lastBumpSoundTime = now
+            val vol = ((speed - 3.5f) / 16f).coerceIn(0.2f, 0.8f)
             soundPool?.play(bumpSoundId, vol, vol, 1, 0, 1.0f)
         }
+    }
+
+    private fun playExplosionSound() {
+        if (!soundEnabled || popSoundId == 0) return
+        soundPool?.play(popSoundId, 0.9f, 0.9f, 3, 0, 0.92f)
     }
 
     private fun playSnapSound() {
         if (!soundEnabled || snapSoundId == 0) return
         soundPool?.play(snapSoundId, 0.5f, 0.5f, 1, 0, 1.0f)
-    }
-
-    private fun playPopExplosionSound() {
-        if (!soundEnabled) return
-        if (popSoundId != 0) {
-            soundPool?.play(popSoundId, 0.85f, 0.85f, 2, 0, 0.92f)
-        }
     }
 
     fun releaseSounds() {
@@ -517,11 +448,10 @@ class GravityLauncherView(context: Context) : View(context) {
         topInset = top.toFloat()
         bottomInset = bottom.toFloat()
         updateGameToggleRect()
-        updateGravityWindowBounds()
         if (isGameMode) {
             setupGameFormation()
         } else {
-            arrangeGridAppsOnly()
+            arrangeInGrid()
         }
     }
 
@@ -546,7 +476,7 @@ class GravityLauncherView(context: Context) : View(context) {
             val myPackage = context.packageName
 
             val density = resources.displayMetrics.density
-            val iconSize = (54 * density).toInt()
+            val iconSize = (58 * density).toInt()
             val halfSize = iconSize / 2f
 
             val loaded = mutableListOf<AppItem>()
@@ -564,8 +494,7 @@ class GravityLauncherView(context: Context) : View(context) {
                         iconBitmap = roundedBmp,
                         x = 0f,
                         y = 0f,
-                        radius = halfSize,
-                        inWindow = false
+                        radius = halfSize
                     )
                 )
             }
@@ -573,29 +502,25 @@ class GravityLauncherView(context: Context) : View(context) {
             post {
                 apps.clear()
                 apps.addAll(loaded.sortedBy { it.label.lowercase() })
-                updateGravityWindowBounds()
                 if (isGameMode) {
                     setupGameFormation()
                 } else {
-                    arrangeGridAppsOnly()
+                    arrangeInGrid()
                 }
                 invalidate()
             }
         }.start()
     }
 
-    fun arrangeGridAppsOnly() {
+    fun arrangeInGrid() {
         if (width == 0 || apps.isEmpty()) return
-        val gridApps = apps.filter { !it.inWindow }
-        if (gridApps.isEmpty()) return
-
-        val half = gridApps.first().radius
-        val step = half * 2.35f
+        val half = apps.first().radius
+        val step = half * 2.45f
         val cols = max(4, ((width - step) / step).toInt())
         val startX = (width - (cols - 1) * step) / 2f
-        val startY = topInset + half * 2.5f
+        val startY = topInset + half * 2.6f
 
-        gridApps.forEachIndexed { index, app ->
+        apps.forEachIndexed { index, app ->
             val col = index % cols
             val row = index / cols
             app.x = startX + col * step
@@ -643,8 +568,8 @@ class GravityLauncherView(context: Context) : View(context) {
                 x = x,
                 y = y,
                 radius = 18f,
-                maxRadius = 150f,
-                alpha = 230
+                maxRadius = 155f,
+                alpha = 235
             )
         )
 
@@ -655,9 +580,9 @@ class GravityLauncherView(context: Context) : View(context) {
             Color.rgb(120, 220, 255)
         )
 
-        repeat(24) {
+        repeat(26) {
             val angle = Random.nextFloat() * PI.toFloat() * 2f
-            val speed = Random.nextFloat() * 11f + 3f
+            val speed = Random.nextFloat() * 12f + 3f
             val life = Random.nextFloat() * 0.35f + 0.35f
             particles.add(
                 Particle(
@@ -673,7 +598,7 @@ class GravityLauncherView(context: Context) : View(context) {
             )
         }
 
-        playPopExplosionSound()
+        playExplosionSound()
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
     }
 
@@ -700,12 +625,6 @@ class GravityLauncherView(context: Context) : View(context) {
                 iterW.remove()
             }
         }
-
-        val pkg = pendingLaunchPackage
-        if (pkg != null && System.currentTimeMillis() >= pendingLaunchTime) {
-            pendingLaunchPackage = null
-            launchApp(pkg)
-        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -718,7 +637,6 @@ class GravityLauncherView(context: Context) : View(context) {
         if (isGameMode) {
             stepGamePhysics()
 
-            // Линия натяжения и прогноз полёта при прицеливании
             slingshotApp?.let { shooter ->
                 if (isAiming) {
                     val pullDx = shooter.x - aimCurrentX
@@ -739,37 +657,18 @@ class GravityLauncherView(context: Context) : View(context) {
             for (app in apps) {
                 if (app.x < -app.radius * 2f || app.y < -app.radius * 2f) continue
                 val isShooter = app == slingshotApp
-                drawAppSquare(canvas, app, highlighted = isShooter, isSlingshot = isShooter)
+                drawAppSquare(canvas, app, isSlingshot = isShooter)
             }
 
-            canvas.drawText("Попаданий: $hitCount", 28f, topInset + 60f, gameHudPaint)
+            canvas.drawText("Взрывов: $hitCount", 28f, topInset + 60f, gameHudPaint)
         } else {
-            stepWindowPhysics()
+            stepGravityPhysics()
 
             for (app in apps) {
-                if (!app.inWindow) {
-                    drawAppSquare(canvas, app, highlighted = false, isSlingshot = false)
-                }
-            }
-
-            val windowApps = apps.filter { it.inWindow }
-            if (width > 0 && gravityWindowRect.width() > 0f) {
-                canvas.drawRoundRect(gravityWindowRect, 26f, 26f, windowFillPaint)
-                canvas.drawRoundRect(gravityWindowRect, 26f, 26f, windowStrokePaint)
-                val title = if (windowApps.isEmpty()) {
-                    "Отдельное окно · долгий тап по иконке добавит сюда"
-                } else {
-                    "Отдельное окно (${windowApps.size}) · долгий тап вернёт в сетку"
-                }
-                canvas.drawText(title, gravityWindowRect.left + 22f, gravityWindowRect.top + 38f, windowHeaderPaint)
-            }
-
-            for (app in windowApps) {
-                drawAppSquare(canvas, app, highlighted = true, isSlingshot = false)
+                drawAppSquare(canvas, app, isSlingshot = false)
             }
         }
 
-        // Рисуем ударные волны и частицы взрывов
         for (w in shockwaves) {
             shockwavePaint.color = Color.argb(w.alpha.coerceIn(0, 255), 255, 200, 90)
             canvas.drawCircle(w.x, w.y, w.radius, shockwavePaint)
@@ -786,7 +685,6 @@ class GravityLauncherView(context: Context) : View(context) {
             canvas.drawCircle(p.x, p.y, p.radius * (p.life / p.maxLife).coerceAtLeast(0.2f), particlePaint)
         }
 
-        // Кнопка переключения игрового режима
         if (width > 0) {
             canvas.drawRoundRect(
                 gameToggleRect,
@@ -808,9 +706,9 @@ class GravityLauncherView(context: Context) : View(context) {
 
         if (apps.isNotEmpty()) {
             val bottomHint = if (isGameMode) {
-                "Оттяни иконку назад и отпусти · сбитая иконка взрывается и запускается"
+                "Оттяни иконку и отпусти — сбивает цели со взрывом (приложения не запускаются)"
             } else {
-                "Долгий тап — в окно/из окна · Встряхни — перемешать окно"
+                "Встряхни — перемешать · Двойной тап — сетка"
             }
             canvas.drawText(
                 bottomHint,
@@ -823,7 +721,7 @@ class GravityLauncherView(context: Context) : View(context) {
         postInvalidateOnAnimation()
     }
 
-    private fun drawAppSquare(canvas: Canvas, app: AppItem, highlighted: Boolean, isSlingshot: Boolean) {
+    private fun drawAppSquare(canvas: Canvas, app: AppItem, isSlingshot: Boolean) {
         val half = app.radius
         val cornerRadius = half * 0.44f
 
@@ -836,12 +734,12 @@ class GravityLauncherView(context: Context) : View(context) {
         canvas.drawBitmap(app.iconBitmap, -half, -half, bitmapPaint)
 
         squareRect.set(-half + 1.5f, -half + 1.5f, half - 1.5f, half - 1.5f)
-        val stroke = when {
-            isSlingshot -> slingshotBorderPaint
-            highlighted -> windowAppBorderPaint
-            else -> borderPaint
-        }
-        canvas.drawRoundRect(squareRect, cornerRadius, cornerRadius, stroke)
+        canvas.drawRoundRect(
+            squareRect,
+            cornerRadius,
+            cornerRadius,
+            if (isSlingshot) slingshotBorderPaint else borderPaint
+        )
 
         canvas.restore()
     }
@@ -901,14 +799,17 @@ class GravityLauncherView(context: Context) : View(context) {
             if (app.x - app.radius < minX) {
                 app.x = minX + app.radius
                 app.vx = -app.vx * 0.55f
+                playBumpSound(abs(app.vx))
             } else if (app.x + app.radius > maxX) {
                 app.x = maxX - app.radius
                 app.vx = -app.vx * 0.55f
+                playBumpSound(abs(app.vx))
             }
 
             if (app.y - app.radius < minY) {
                 app.y = minY + app.radius
                 app.vy = -app.vy * 0.55f
+                playBumpSound(abs(app.vy))
             } else if (app.y + app.radius > maxY) {
                 app.y = maxY - app.radius
                 app.vy = -app.vy * 0.65f
@@ -917,7 +818,6 @@ class GravityLauncherView(context: Context) : View(context) {
             }
         }
 
-        // Столкновения в игровом режиме: сбитая иконка взрывается и запускает приложение
         for (i in 0 until activeApps.size) {
             val a = activeApps[i]
             for (j in i + 1 until activeApps.size) {
@@ -950,14 +850,12 @@ class GravityLauncherView(context: Context) : View(context) {
                         b.vx = (b.vx + impulse * nx).coerceIn(-maxSpeed, maxSpeed)
                         b.vy = (b.vy + impulse * ny).coerceIn(-maxSpeed, maxSpeed)
 
-                        if (impact > 6.5f) {
+                        if (impact > 7.5f) {
                             hitCount++
                             val target = if (a == slingshotApp) b else if (b == slingshotApp) a else b
                             spawnExplosion(target.x, target.y, Color.rgb(255, 145, 50))
-                            if (pendingLaunchPackage == null) {
-                                pendingLaunchPackage = target.packageName
-                                pendingLaunchTime = System.currentTimeMillis() + 260L
-                            }
+                        } else {
+                            playBumpSound(impact)
                         }
                     }
                 }
@@ -965,11 +863,8 @@ class GravityLauncherView(context: Context) : View(context) {
         }
     }
 
-    private fun stepWindowPhysics() {
+    private fun stepGravityPhysics() {
         if (width == 0 || height == 0 || apps.isEmpty()) return
-
-        val windowApps = apps.filter { it.inWindow }
-        if (windowApps.isEmpty()) return
 
         val alpha = 0.14f
         gx += (targetGx - gx) * alpha
@@ -978,13 +873,12 @@ class GravityLauncherView(context: Context) : View(context) {
         val damping = 0.92f
         val bounce = 0.16f
         val gravityScale = 0.045f
+        val minX = 0f
+        val maxX = width.toFloat()
+        val minY = topInset + 80f
+        val maxY = height.toFloat() - bottomInset - 60f
 
-        val minX = gravityWindowRect.left + 8f
-        val maxX = gravityWindowRect.right - 8f
-        val minY = gravityWindowRect.top + 52f
-        val maxY = gravityWindowRect.bottom - 8f
-
-        for (app in windowApps) {
+        for (app in apps) {
             if (app.isDragged) continue
 
             app.vx = ((app.vx + gx * gravityScale) * damping).coerceIn(-maxSpeed, maxSpeed)
@@ -1036,10 +930,10 @@ class GravityLauncherView(context: Context) : View(context) {
         }
 
         repeat(6) {
-            for (i in 0 until windowApps.size) {
-                val a = windowApps[i]
-                for (j in i + 1 until windowApps.size) {
-                    val b = windowApps[j]
+            for (i in 0 until apps.size) {
+                val a = apps[i]
+                for (j in i + 1 until apps.size) {
+                    val b = apps[j]
                     val dx = b.x - a.x
                     val dy = b.y - a.y
                     val distSq = dx * dx + dy * dy
@@ -1136,29 +1030,14 @@ class GravityLauncherView(context: Context) : View(context) {
                         aimCurrentY = event.y
                         tapped.vx = 0f
                         tapped.vy = 0f
-                        tapped.x = event.x
-                        tapped.y = event.y
                     }
                     return true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
                     if (isAiming) {
-                        slingshotApp?.let { shooter ->
-                            aimCurrentX = event.x
-                            aimCurrentY = event.y
-                            val maxPull = 240f
-                            val dx = aimCurrentX - shooter.x
-                            val dy = aimCurrentY - shooter.y
-                            val dist = hypot(dx, dy)
-                            if (dist > maxPull) {
-                                shooter.x = aimCurrentX - (dx / dist) * maxPull
-                                shooter.y = aimCurrentY - (dy / dist) * maxPull
-                            } else {
-                                shooter.x = shooter.x
-                                shooter.y = shooter.y
-                            }
-                        }
+                        aimCurrentX = event.x
+                        aimCurrentY = event.y
                     }
                     return true
                 }
@@ -1169,12 +1048,11 @@ class GravityLauncherView(context: Context) : View(context) {
                             val pullDx = shooter.x - event.x
                             val pullDy = shooter.y - event.y
                             val pullDist = hypot(pullDx, pullDy)
-                            if (pullDist > 25f) {
+                            if (pullDist > 22f) {
                                 shooter.vx = (pullDx * 0.24f).coerceIn(-maxSpeed, maxSpeed)
                                 shooter.vy = (pullDy * 0.24f).coerceIn(-maxSpeed, maxSpeed)
-                                playSnapSound()
-                            } else {
-                                launchApp(shooter.packageName)
+                                playLaunchSound()
+                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             }
                         }
                     }
@@ -1192,7 +1070,6 @@ class GravityLauncherView(context: Context) : View(context) {
                 lastTouchX = event.x
                 lastTouchY = event.y
                 isDraggingMoved = false
-                longPressTriggered = false
 
                 draggedApp = apps.asReversed().firstOrNull { app ->
                     abs(event.x - app.x) <= app.radius * 1.15f &&
@@ -1210,28 +1087,16 @@ class GravityLauncherView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (longPressTriggered) return true
                 draggedApp?.let { app ->
                     val dx = event.x - lastTouchX
                     val dy = event.y - lastTouchY
                     if (hypot(event.x - touchStartX, event.y - touchStartY) > 18f) {
                         isDraggingMoved = true
                     }
-                    if (app.inWindow) {
-                        app.x = event.x.coerceIn(
-                            gravityWindowRect.left + app.radius,
-                            gravityWindowRect.right - app.radius
-                        )
-                        app.y = event.y.coerceIn(
-                            gravityWindowRect.top + 48f + app.radius,
-                            gravityWindowRect.bottom - app.radius
-                        )
-                        app.vx = (dx * 0.5f).coerceIn(-maxSpeed, maxSpeed)
-                        app.vy = (dy * 0.5f).coerceIn(-maxSpeed, maxSpeed)
-                    } else {
-                        app.x = event.x
-                        app.y = event.y
-                    }
+                    app.x = event.x
+                    app.y = event.y
+                    app.vx = (dx * 0.5f).coerceIn(-maxSpeed, maxSpeed)
+                    app.vy = (dy * 0.5f).coerceIn(-maxSpeed, maxSpeed)
                     lastTouchX = event.x
                     lastTouchY = event.y
                 }
@@ -1239,21 +1104,13 @@ class GravityLauncherView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val wasLongPress = longPressTriggered
                 draggedApp?.let { app ->
                     app.isDragged = false
-                    if (!app.inWindow) {
-                        if (!wasLongPress && !isDraggingMoved && event.actionMasked == MotionEvent.ACTION_UP) {
-                            launchApp(app.packageName)
-                        } else {
-                            arrangeGridAppsOnly()
-                        }
-                    } else if (!wasLongPress && !isDraggingMoved && event.actionMasked == MotionEvent.ACTION_UP) {
+                    if (!isDraggingMoved && event.actionMasked == MotionEvent.ACTION_UP) {
                         launchApp(app.packageName)
                     }
                 }
                 draggedApp = null
-                longPressTriggered = false
                 return true
             }
         }
