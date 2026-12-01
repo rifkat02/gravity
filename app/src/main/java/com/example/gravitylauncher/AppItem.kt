@@ -12,6 +12,7 @@ data class AppItem(
     var vy: Float = 0f,
     var angle: Float = 0f,
     var vAngle: Float = 0f,
-    val radius: Float,
-    var isDragged: Boolean = false
+    var radius: Float,
+    var isDragged: Boolean = false,
+    var inWindow: Boolean = false
 )
