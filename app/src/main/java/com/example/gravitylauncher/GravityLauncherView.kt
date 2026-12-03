@@ -2,13 +2,10 @@ package com.example.gravitylauncher
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.media.AudioAttributes
 import android.media.SoundPool
-import android.provider.Settings
-import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -21,6 +18,36 @@ import kotlin.math.*
 import kotlin.random.Random
 
 class GravityLauncherView(context: Context) : View(context) {
+
+    private enum class ScreenState {
+        LEVEL_SELECT,
+        PLAYING,
+        LEVEL_WIN,
+        LEVEL_FAIL
+    }
+
+    private enum class TargetKind {
+        NORMAL,     // 1 попадание
+        ARMORED,    // 2 попадания (синяя рамка)
+        EXPLOSIVE   // взрывает соседей при попадании (красная рамка)
+    }
+
+    private data class TargetBlock(
+        val iconBitmap: Bitmap,
+        var x: Float,
+        var y: Float,
+        var vx: Float = 0f,
+        var vy: Float = 0f,
+        val radius: Float,
+        val kind: TargetKind,
+        var hp: Int,
+        val maxHp: Int,
+        var destroyed: Boolean = false
+    )
+
+    private data class BarrierWall(
+        val rect: RectF
+    )
 
     private data class Particle(
         var x: Float,
@@ -38,170 +65,189 @@ class GravityLauncherView(context: Context) : View(context) {
         var y: Float,
         var radius: Float,
         var maxRadius: Float,
-        var alpha: Int
+        var alpha: Int,
+        var color: Int
     )
 
-    private val apps = mutableListOf<AppItem>()
+    private val prefs = context.getSharedPreferences("icon_smash_progress", Context.MODE_PRIVATE)
+    private val totalLevels = 6
+
+    private var state = ScreenState.PLAYING
+    private var currentLevel = 1
+    private var unlockedLevel = prefs.getInt("unlocked_level", 1).coerceIn(1, totalLevels)
+
+    private val iconPool = mutableListOf<Bitmap>()
+    private val targets = mutableListOf<TargetBlock>()
+    private val barriers = mutableListOf<BarrierWall>()
     private val particles = mutableListOf<Particle>()
     private val shockwaves = mutableListOf<Shockwave>()
-
-    private var gx = 0f
-    private var gy = 9.8f
-    private var targetGx = 0f
-    private var targetGy = 9.8f
-
-    private val maxSpeed = 28f
-    private val soundEnabled = true
 
     private var topInset = 0f
     private var bottomInset = 0f
 
-    // Игровой режим в стиле Angry Birds (без запуска приложений)
-    private var isGameMode = false
-    private var slingshotApp: AppItem? = null
+    // Снаряд в рогатке
+    private var shooterBitmap: Bitmap? = null
+    private var shooterAnchorX = 0f
+    private var shooterAnchorY = 0f
+    private var shooterX = 0f
+    private var shooterY = 0f
+    private var shooterVx = 0f
+    private var shooterVy = 0f
+    private var shooterRadius = 64f
     private var isAiming = false
-    private var aimCurrentX = 0f
-    private var aimCurrentY = 0f
-    private var hitCount = 0
+    private var isProjectileFlying = false
+    private var flightStartTime = 0L
 
-    private val gameToggleRect = RectF()
+    private var shotsLeft = 5
+    private var maxShotsForLevel = 5
+    private var score = 0
+    private var earnedStars = 0
 
-    private var draggedApp: AppItem? = null
-    private var touchStartX = 0f
-    private var touchStartY = 0f
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var isDraggingMoved = false
+    private val maxSpeed = 30f
+    private val soundEnabled = true
 
-    private var lastHapticTime = 0L
     private var lastBumpSoundTime = 0L
-
     private var soundPool: SoundPool? = null
     private var launchSoundId = 0
     private var bumpSoundId = 0
     private var popSoundId = 0
-    private var snapSoundId = 0
+    private var winSoundId = 0
 
-    // Баннер выбора лаунчера по умолчанию
-    private var showDefaultPrompt = false
-    private val chooseButtonRect = RectF()
-    private val dismissButtonRect = RectF()
-    private val bannerRect = RectF()
+    // Кнопки интерфейса
+    private val levelsBtnRect = RectF()
+    private val restartBtnRect = RectF()
+    private val modalPrimaryBtnRect = RectF()
+    private val modalSecondaryBtnRect = RectF()
+    private val levelCardRects = Array(totalLevels) { RectF() }
 
-    private val bgDimPaint = Paint().apply {
-        color = Color.argb(105, 12, 16, 26)
+    private val bgPaint = Paint().apply {
+        color = Color.rgb(15, 21, 34)
     }
 
-    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(85, 0, 0, 0)
+    private val topBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 24, 33, 52)
     }
 
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2.5f
-        color = Color.argb(115, 255, 255, 255)
-    }
-
-    private val slingshotBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 4f
-        color = Color.rgb(255, 185, 55)
-    }
-
-    private val aimLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 4f
-        color = Color.argb(210, 255, 195, 70)
-    }
-
-    private val aimDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(210, 255, 220, 120)
-    }
-
-    private val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    private val shockwavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 4f
-    }
-
-    private val gameHudPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textSize = 32f
         isFakeBoldText = true
     }
 
-    private val toggleBtnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 38, 48, 72)
-    }
-
-    private val toggleBtnActivePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(224, 92, 42)
-    }
-
-    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(165, 255, 255, 255)
-        textSize = 28f
-        textAlign = Paint.Align.CENTER
-    }
-
-    private val bannerBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(235, 24, 31, 48)
-    }
-
-    private val bannerBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2f
-        color = Color.argb(120, 125, 175, 255)
-    }
-
-    private val bannerTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 36f
+    private val hudSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 205, 85)
+        textSize = 30f
         isFakeBoldText = true
     }
 
-    private val bannerSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(205, 200, 215, 240)
-        textSize = 28f
+    private val btnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(52, 72, 108)
     }
 
-    private val chooseBtnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(66, 133, 244)
+    private val accentBtnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(230, 98, 44)
     }
 
-    private val dismissBtnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(90, 255, 255, 255)
+    private val greenBtnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(46, 168, 92)
+    }
+
+    private val lockedCardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(140, 40, 48, 66)
     }
 
     private val btnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 30f
+        textSize = 28f
         isFakeBoldText = true
         textAlign = Paint.Align.CENTER
     }
 
+    private val titleCenterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 48f
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val subtitleCenterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(195, 212, 238)
+        textSize = 32f
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(95, 0, 0, 0)
+    }
+
+    private val normalBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        color = Color.argb(165, 255, 255, 255)
+    }
+
+    private val armoredBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 5f
+        color = Color.rgb(75, 185, 255)
+    }
+
+    private val explosiveBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 5f
+        color = Color.rgb(255, 82, 72)
+    }
+
+    private val shooterBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 4.5f
+        color = Color.rgb(255, 195, 65)
+    }
+
+    private val barrierPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(66, 82, 112)
+    }
+
+    private val barrierStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        color = Color.rgb(130, 155, 195)
+    }
+
+    private val slingshotBandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 6f
+        color = Color.rgb(255, 185, 60)
+    }
+
+    private val aimDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 255, 225, 130)
+    }
+
+    private val overlayPaint = Paint().apply {
+        color = Color.argb(185, 10, 14, 24)
+    }
+
+    private val modalCardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(26, 35, 54)
+    }
+
+    private val modalStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        color = Color.rgb(110, 165, 245)
+    }
+
+    private val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shockwavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 5f
+    }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
     private val squareRect = RectF()
     private val shadowRect = RectF()
-
-    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDoubleTap(e: MotionEvent): Boolean {
-            if (isGameMode) {
-                setupGameFormation()
-                playSnapSound()
-                return true
-            }
-            if (draggedApp == null) {
-                arrangeInGrid()
-                playSnapSound()
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                return true
-            }
-            return false
-        }
-    })
+    private val modalRect = RectF()
 
     init {
         initSounds()
@@ -209,135 +255,288 @@ class GravityLauncherView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        updateGameToggleRect()
-        if (isGameMode) {
-            setupGameFormation()
-        } else {
-            arrangeInGrid()
+        updateUiLayout()
+        if (iconPool.isNotEmpty() && targets.isEmpty() && state == ScreenState.PLAYING) {
+            startLevel(currentLevel)
         }
     }
 
-    private fun updateGameToggleRect() {
-        if (width == 0) return
-        val top = topInset + 18f
-        gameToggleRect.set(width - 230f, top, width - 24f, top + 68f)
+    fun setSystemInsets(top: Int, bottom: Int) {
+        topInset = top.toFloat()
+        bottomInset = bottom.toFloat()
+        updateUiLayout()
     }
 
-    private fun toggleGameMode() {
-        isGameMode = !isGameMode
-        isAiming = false
-        slingshotApp = null
-        draggedApp = null
-        hitCount = 0
+    private fun updateUiLayout() {
+        if (width == 0 || height == 0) return
+        val top = topInset + 16f
+        levelsBtnRect.set(width - 210f, top, width - 24f, top + 64f)
+        restartBtnRect.set(width - 370f, top, width - 224f, top + 64f)
+
+        shooterAnchorX = width / 2f
+        shooterAnchorY = height - bottomInset - 210f
+        if (!isAiming && !isProjectileFlying) {
+            shooterX = shooterAnchorX
+            shooterY = shooterAnchorY
+        }
+
+        val modalW = width * 0.82f
+        val modalH = 440f
+        val left = (width - modalW) / 2f
+        val mTop = (height - modalH) / 2f
+        modalRect.set(left, mTop, left + modalW, mTop + modalH)
+
+        val btnW = (modalW - 72f) / 2f
+        val btnTop = modalRect.bottom - 104f
+        val btnBottom = modalRect.bottom - 28f
+        modalSecondaryBtnRect.set(modalRect.left + 24f, btnTop, modalRect.left + 24f + btnW, btnBottom)
+        modalPrimaryBtnRect.set(modalRect.right - 24f - btnW, btnTop, modalRect.right - 24f, btnBottom)
+
+        // Карточки выбора уровней (2 колонки x 3 ряда)
+        val gridTop = topInset + 190f
+        val gap = 26f
+        val cardW = (width - gap * 3f) / 2f
+        val cardH = 155f
+        for (i in 0 until totalLevels) {
+            val col = i % 2
+            val row = i / 2
+            val cLeft = gap + col * (cardW + gap)
+            val cTop = gridTop + row * (cardH + gap)
+            levelCardRects[i].set(cLeft, cTop, cLeft + cardW, cTop + cardH)
+        }
+    }
+
+    fun loadIconsAndStart() {
+        Thread {
+            val pm = context.packageManager
+            val intent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolveInfos = pm.queryIntentActivities(intent, 0)
+            val myPackage = context.packageName
+
+            val density = resources.displayMetrics.density
+            val iconSize = (56 * density).toInt()
+            val loaded = mutableListOf<Bitmap>()
+
+            for (info in resolveInfos) {
+                if (info.activityInfo.packageName == myPackage) continue
+                try {
+                    val bmp = createRoundedSquareIcon(info.loadIcon(pm), iconSize)
+                    loaded.add(bmp)
+                } catch (_: Exception) {
+                }
+                if (loaded.size >= 40) break
+            }
+
+            // Если на устройстве/эмуляторе мало иконок, добиваем красивыми игровыми значками
+            val fallbackColors = intArrayOf(
+                Color.rgb(66, 133, 244),
+                Color.rgb(234, 67, 53),
+                Color.rgb(251, 188, 5),
+                Color.rgb(52, 168, 83),
+                Color.rgb(171, 71, 188),
+                Color.rgb(0, 172, 193)
+            )
+            var idx = 0
+            while (loaded.size < 24) {
+                loaded.add(createFallbackGameIcon(iconSize, fallbackColors[idx % fallbackColors.size], idx + 1))
+                idx++
+            }
+
+            post {
+                shooterRadius = iconSize / 2f
+                iconPool.clear()
+                iconPool.addAll(loaded)
+                updateUiLayout()
+                startLevel(currentLevel)
+                invalidate()
+            }
+        }.start()
+    }
+
+    private fun createRoundedSquareIcon(drawable: Drawable, size: Int): Bitmap {
+        val raw = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val rawCanvas = Canvas(raw)
+        drawable.setBounds(0, 0, size, size)
+        drawable.draw(rawCanvas)
+
+        val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val cornerRadius = size * 0.22f
+
+        paint.color = Color.rgb(30, 36, 52)
+        canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), cornerRadius, cornerRadius, paint)
+
+        val shader = BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        paint.shader = shader
+        val inset = size * 0.04f
+        canvas.drawRoundRect(
+            inset,
+            inset,
+            size - inset,
+            size - inset,
+            cornerRadius * 0.9f,
+            cornerRadius * 0.9f,
+            paint
+        )
+        return output
+    }
+
+    private fun createFallbackGameIcon(size: Int, bgColor: Int, number: Int): Bitmap {
+        val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bgColor }
+        val r = size * 0.22f
+        canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), r, r, paint)
+
+        val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = size * 0.42f
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText(number.toString(), size / 2f, size * 0.65f, txtPaint)
+        return output
+    }
+
+    private fun startLevel(level: Int) {
+        if (width == 0 || height == 0 || iconPool.isEmpty()) return
+
+        currentLevel = level.coerceIn(1, totalLevels)
+        state = ScreenState.PLAYING
+        targets.clear()
+        barriers.clear()
         particles.clear()
         shockwaves.clear()
+        score = 0
+        earnedStars = 0
 
-        if (isGameMode) {
-            setupGameFormation()
-        } else {
-            apps.forEach {
-                it.vx = 0f
-                it.vy = 0f
-                it.isDragged = false
+        val shuffledIcons = iconPool.shuffled()
+        var iconCursor = 0
+        fun nextIcon(): Bitmap {
+            val bmp = shuffledIcons[iconCursor % shuffledIcons.size]
+            iconCursor++
+            return bmp
+        }
+
+        shooterBitmap = nextIcon()
+        resetShooter()
+
+        val r = shooterRadius
+        val step = r * 2.38f
+        val cx = width / 2f
+        val topArea = topInset + 150f
+
+        when (currentLevel) {
+            1 -> {
+                // Уровень 1: Простая пирамида из 6 целей
+                maxShotsForLevel = 5
+                val rows = listOf(3, 2, 1)
+                rows.forEachIndexed { rowIdx, count ->
+                    val startX = cx - (count - 1) * step / 2f
+                    val y = topArea + rowIdx * step
+                    for (c in 0 until count) {
+                        targets.add(TargetBlock(nextIcon(), startX + c * step, y, radius = r, kind = TargetKind.NORMAL, hp = 1, maxHp = 1))
+                    }
+                }
             }
-            arrangeInGrid()
-        }
-        playSnapSound()
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        invalidate()
-    }
 
-    private fun setupGameFormation() {
-        if (width == 0 || height == 0 || apps.isEmpty()) return
-
-        val shooterY = height - bottomInset - 230f
-        val shooterX = width / 2f
-
-        val shooter = apps.first()
-        slingshotApp = shooter
-        shooter.x = shooterX
-        shooter.y = shooterY
-        shooter.vx = 0f
-        shooter.vy = 0f
-        shooter.isDragged = false
-
-        val targets = apps.drop(1).take(18)
-        val half = shooter.radius
-        val step = half * 2.45f
-        val cols = max(3, min(5, ((width * 0.72f) / step).toInt()))
-        val startX = (width - (cols - 1) * step) / 2f
-        val startY = max(topInset + 120f, height * 0.20f)
-
-        targets.forEachIndexed { idx, app ->
-            val col = idx % cols
-            val row = idx / cols
-            app.x = startX + col * step
-            app.y = startY + row * step
-            app.vx = 0f
-            app.vy = 0f
-            app.isDragged = false
-        }
-
-        apps.drop(1 + targets.size).forEach { app ->
-            app.x = -app.radius * 5f
-            app.y = -app.radius * 5f
-            app.vx = 0f
-            app.vy = 0f
-        }
-    }
-
-    fun refreshDefaultLauncherState() {
-        showDefaultPrompt = !isDefaultLauncher()
-        invalidate()
-    }
-
-    private fun isDefaultLauncher(): Boolean {
-        val testIntent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_HOME)
-        }
-        val resolveInfo = context.packageManager.resolveActivity(
-            testIntent,
-            PackageManager.MATCH_DEFAULT_ONLY
-        )
-        return resolveInfo?.activityInfo?.packageName == context.packageName
-    }
-
-    private fun openDefaultLauncherSettings() {
-        try {
-            val intent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            2 -> {
+                // Уровень 2: Две башни + взрывная иконка в центре
+                maxShotsForLevel = 5
+                for (row in 0..2) {
+                    val y = topArea + row * step
+                    targets.add(TargetBlock(nextIcon(), cx - step * 1.4f, y, radius = r, kind = TargetKind.NORMAL, hp = 1, maxHp = 1))
+                    targets.add(TargetBlock(nextIcon(), cx + step * 1.4f, y, radius = r, kind = TargetKind.NORMAL, hp = 1, maxHp = 1))
+                }
+                targets.add(TargetBlock(nextIcon(), cx, topArea + step, radius = r, kind = TargetKind.EXPLOSIVE, hp = 1, maxHp = 1))
             }
-            context.startActivity(intent)
-        } catch (_: Exception) {
-            val fallback = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_HOME)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+            3 -> {
+                // Уровень 3: Полка-препятствие в центре и цели за ней (нужен рикошет или дуга)
+                maxShotsForLevel = 6
+                barriers.add(BarrierWall(RectF(cx - width * 0.24f, topArea + step * 2.3f, cx + width * 0.24f, topArea + step * 2.3f + 26f)))
+                for (c in -1..1) {
+                    targets.add(TargetBlock(nextIcon(), cx + c * step, topArea + step * 1.3f, radius = r, kind = TargetKind.NORMAL, hp = 1, maxHp = 1))
+                }
+                targets.add(TargetBlock(nextIcon(), cx - step * 0.6f, topArea + step * 0.2f, radius = r, kind = TargetKind.ARMORED, hp = 2, maxHp = 2))
+                targets.add(TargetBlock(nextIcon(), cx + step * 0.6f, topArea + step * 0.2f, radius = r, kind = TargetKind.ARMORED, hp = 2, maxHp = 2))
             }
-            context.startActivity(fallback)
+
+            4 -> {
+                // Уровень 4: Крепость с бронированными и взрывными целями
+                maxShotsForLevel = 6
+                for (row in 0..2) {
+                    for (col in -1..1) {
+                        val kind = when {
+                            row == 1 && col == 0 -> TargetKind.EXPLOSIVE
+                            row == 2 -> TargetKind.ARMORED
+                            else -> TargetKind.NORMAL
+                        }
+                        val hp = if (kind == TargetKind.ARMORED) 2 else 1
+                        targets.add(TargetBlock(nextIcon(), cx + col * step, topArea + row * step, radius = r, kind = kind, hp = hp, maxHp = hp))
+                    }
+                }
+            }
+
+            5 -> {
+                // Уровень 5: Две боковые стенки-коридор и 10 целей
+                maxShotsForLevel = 7
+                barriers.add(BarrierWall(RectF(width * 0.14f, topArea + step * 1.1f, width * 0.14f + 24f, topArea + step * 3.4f)))
+                barriers.add(BarrierWall(RectF(width * 0.86f - 24f, topArea + step * 1.1f, width * 0.86f, topArea + step * 3.4f)))
+                for (row in 0..2) {
+                    for (col in -1..1) {
+                        val kind = if ((row + col) % 2 == 0) TargetKind.ARMORED else TargetKind.NORMAL
+                        val hp = if (kind == TargetKind.ARMORED) 2 else 1
+                        targets.add(TargetBlock(nextIcon(), cx + col * step, topArea + row * step, radius = r, kind = kind, hp = hp, maxHp = hp))
+                    }
+                }
+                targets.add(TargetBlock(nextIcon(), cx, topArea + step * 3.1f, radius = r, kind = TargetKind.EXPLOSIVE, hp = 1, maxHp = 1))
+            }
+
+            else -> {
+                // Уровень 6: Финальный босс-ромб (12 целей + барьеры)
+                maxShotsForLevel = 7
+                barriers.add(BarrierWall(RectF(cx - width * 0.28f, topArea + step * 3.3f, cx - 24f, topArea + step * 3.3f + 24f)))
+                barriers.add(BarrierWall(RectF(cx + 24f, topArea + step * 3.3f, cx + width * 0.28f, topArea + step * 3.3f + 24f)))
+                for (row in 0..2) {
+                    for (col in -1..1) {
+                        val kind = when {
+                            col == 0 && row == 1 -> TargetKind.EXPLOSIVE
+                            row == 0 || row == 2 -> TargetKind.ARMORED
+                            else -> TargetKind.NORMAL
+                        }
+                        val hp = if (kind == TargetKind.ARMORED) 2 else 1
+                        targets.add(TargetBlock(nextIcon(), cx + col * step, topArea + row * step, radius = r, kind = kind, hp = hp, maxHp = hp))
+                    }
+                }
+                targets.add(TargetBlock(nextIcon(), cx - step * 1.6f, topArea + step * 1.5f, radius = r, kind = TargetKind.EXPLOSIVE, hp = 1, maxHp = 1))
+                targets.add(TargetBlock(nextIcon(), cx + step * 1.6f, topArea + step * 1.5f, radius = r, kind = TargetKind.EXPLOSIVE, hp = 1, maxHp = 1))
+            }
         }
+
+        shotsLeft = maxShotsForLevel
     }
 
-    fun shakeApps() {
-        if (isGameMode) {
-            setupGameFormation()
-            playSnapSound()
-            return
+    private fun resetShooter() {
+        isAiming = false
+        isProjectileFlying = false
+        shooterX = shooterAnchorX
+        shooterY = shooterAnchorY
+        shooterVx = 0f
+        shooterVy = 0f
+        if (iconPool.isNotEmpty()) {
+            shooterBitmap = iconPool.random()
         }
-        for (app in apps) {
-            if (app.isDragged) continue
-            app.vx = (app.vx + Random.nextFloat() * 14f - 7f).coerceIn(-maxSpeed, maxSpeed)
-            app.vy = (app.vy - Random.nextFloat() * 11f - 3f).coerceIn(-maxSpeed, maxSpeed)
-        }
-        playSnapSound()
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        invalidate()
     }
 
     private fun initSounds() {
         if (!soundEnabled) return
         try {
             val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setUsage(AudioAttributes.USAGE_GAME)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
 
@@ -346,15 +545,10 @@ class GravityLauncherView(context: Context) : View(context) {
                 .setAudioAttributes(attrs)
                 .build()
 
-            val launchFile = writeToneWavToCache("gravity_launch.wav", 65, 210.0, 580.0, 0.28)
-            val bumpFile = writeToneWavToCache("gravity_bump.wav", 24, 155.0, 68.0, 0.24)
-            val popFile = writeToneWavToCache("gravity_pop.wav", 90, 290.0, 55.0, 0.38)
-            val snapFile = writeToneWavToCache("gravity_snap.wav", 42, 340.0, 520.0, 0.18)
-
-            launchSoundId = soundPool?.load(launchFile.absolutePath, 1) ?: 0
-            bumpSoundId = soundPool?.load(bumpFile.absolutePath, 1) ?: 0
-            popSoundId = soundPool?.load(popFile.absolutePath, 1) ?: 0
-            snapSoundId = soundPool?.load(snapFile.absolutePath, 1) ?: 0
+            launchSoundId = soundPool?.load(writeToneWavToCache("g_launch.wav", 70, 220.0, 620.0, 0.30).absolutePath, 1) ?: 0
+            bumpSoundId = soundPool?.load(writeToneWavToCache("g_bump.wav", 28, 170.0, 75.0, 0.26).absolutePath, 1) ?: 0
+            popSoundId = soundPool?.load(writeToneWavToCache("g_pop.wav", 105, 310.0, 52.0, 0.42).absolutePath, 1) ?: 0
+            winSoundId = soundPool?.load(writeToneWavToCache("g_win.wav", 180, 440.0, 880.0, 0.32).absolutePath, 1) ?: 0
         } catch (_: Exception) {
             soundPool = null
         }
@@ -415,28 +609,25 @@ class GravityLauncherView(context: Context) : View(context) {
     }
 
     private fun playLaunchSound() {
-        if (!soundEnabled || launchSoundId == 0) return
-        soundPool?.play(launchSoundId, 0.7f, 0.7f, 2, 0, 1.05f)
+        if (soundEnabled && launchSoundId != 0) soundPool?.play(launchSoundId, 0.75f, 0.75f, 2, 0, 1.0f)
     }
 
     private fun playBumpSound(speed: Float) {
         if (!soundEnabled || bumpSoundId == 0) return
         val now = System.currentTimeMillis()
-        if (speed > 4.5f && now - lastBumpSoundTime > 75L) {
+        if (speed > 4f && now - lastBumpSoundTime > 70L) {
             lastBumpSoundTime = now
-            val vol = ((speed - 3.5f) / 16f).coerceIn(0.2f, 0.8f)
+            val vol = ((speed - 3f) / 18f).coerceIn(0.2f, 0.85f)
             soundPool?.play(bumpSoundId, vol, vol, 1, 0, 1.0f)
         }
     }
 
     private fun playExplosionSound() {
-        if (!soundEnabled || popSoundId == 0) return
-        soundPool?.play(popSoundId, 0.9f, 0.9f, 3, 0, 0.92f)
+        if (soundEnabled && popSoundId != 0) soundPool?.play(popSoundId, 0.95f, 0.95f, 3, 0, 0.92f)
     }
 
-    private fun playSnapSound() {
-        if (!soundEnabled || snapSoundId == 0) return
-        soundPool?.play(snapSoundId, 0.5f, 0.5f, 1, 0, 1.0f)
+    private fun playWinSound() {
+        if (soundEnabled && winSoundId != 0) soundPool?.play(winSoundId, 0.85f, 0.85f, 3, 0, 1.0f)
     }
 
     fun releaseSounds() {
@@ -444,145 +635,29 @@ class GravityLauncherView(context: Context) : View(context) {
         soundPool = null
     }
 
-    fun setSystemInsets(top: Int, bottom: Int) {
-        topInset = top.toFloat()
-        bottomInset = bottom.toFloat()
-        updateGameToggleRect()
-        if (isGameMode) {
-            setupGameFormation()
-        } else {
-            arrangeInGrid()
-        }
-    }
-
-    fun updateGravity(sensorX: Float, sensorY: Float) {
-        var nx = -sensorX
-        var ny = sensorY
-
-        if (abs(nx) < 0.25f) nx = 0f
-        if (abs(ny) < 0.25f) ny = 0f
-
-        targetGx = nx.coerceIn(-12f, 12f)
-        targetGy = ny.coerceIn(-12f, 12f)
-    }
-
-    fun loadInstalledApps() {
-        Thread {
-            val pm = context.packageManager
-            val intent = Intent(Intent.ACTION_MAIN, null).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-            }
-            val resolveInfos = pm.queryIntentActivities(intent, 0)
-            val myPackage = context.packageName
-
-            val density = resources.displayMetrics.density
-            val iconSize = (58 * density).toInt()
-            val halfSize = iconSize / 2f
-
-            val loaded = mutableListOf<AppItem>()
-            for (info in resolveInfos) {
-                val pkg = info.activityInfo.packageName
-                if (pkg == myPackage) continue
-                val label = info.loadLabel(pm).toString()
-                val drawable = info.loadIcon(pm)
-                val roundedBmp = createRoundedSquareIcon(drawable, iconSize)
-
-                loaded.add(
-                    AppItem(
-                        label = label,
-                        packageName = pkg,
-                        iconBitmap = roundedBmp,
-                        x = 0f,
-                        y = 0f,
-                        radius = halfSize
-                    )
-                )
-            }
-
-            post {
-                apps.clear()
-                apps.addAll(loaded.sortedBy { it.label.lowercase() })
-                if (isGameMode) {
-                    setupGameFormation()
-                } else {
-                    arrangeInGrid()
-                }
-                invalidate()
-            }
-        }.start()
-    }
-
-    fun arrangeInGrid() {
-        if (width == 0 || apps.isEmpty()) return
-        val half = apps.first().radius
-        val step = half * 2.45f
-        val cols = max(4, ((width - step) / step).toInt())
-        val startX = (width - (cols - 1) * step) / 2f
-        val startY = topInset + half * 2.6f
-
-        apps.forEachIndexed { index, app ->
-            val col = index % cols
-            val row = index / cols
-            app.x = startX + col * step
-            app.y = startY + row * step
-            app.vx = 0f
-            app.vy = 0f
-            app.angle = 0f
-            app.vAngle = 0f
-        }
-    }
-
-    private fun createRoundedSquareIcon(drawable: Drawable, size: Int): Bitmap {
-        val raw = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val rawCanvas = Canvas(raw)
-        drawable.setBounds(0, 0, size, size)
-        drawable.draw(rawCanvas)
-
-        val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val cornerRadius = size * 0.22f
-
-        paint.color = Color.argb(235, 28, 32, 44)
-        canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), cornerRadius, cornerRadius, paint)
-
-        val shader = BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        paint.shader = shader
-        val inset = size * 0.04f
-        canvas.drawRoundRect(
-            inset,
-            inset,
-            size - inset,
-            size - inset,
-            cornerRadius * 0.9f,
-            cornerRadius * 0.9f,
-            paint
-        )
-
-        return output
-    }
-
-    private fun spawnExplosion(x: Float, y: Float, baseColor: Int) {
+    private fun spawnExplosion(x: Float, y: Float, big: Boolean) {
+        val color = if (big) Color.rgb(255, 85, 65) else Color.rgb(255, 195, 70)
         shockwaves.add(
             Shockwave(
                 x = x,
                 y = y,
-                radius = 18f,
-                maxRadius = 155f,
-                alpha = 235
+                radius = 20f,
+                maxRadius = if (big) 260f else 155f,
+                alpha = 240,
+                color = color
             )
         )
 
         val palette = intArrayOf(
-            baseColor,
-            Color.rgb(255, 195, 65),
-            Color.rgb(255, 95, 65),
-            Color.rgb(120, 220, 255)
+            Color.rgb(255, 210, 75),
+            Color.rgb(255, 105, 60),
+            Color.rgb(95, 205, 255),
+            Color.WHITE
         )
-
-        repeat(26) {
+        val count = if (big) 38 else 22
+        repeat(count) {
             val angle = Random.nextFloat() * PI.toFloat() * 2f
-            val speed = Random.nextFloat() * 12f + 3f
+            val speed = Random.nextFloat() * (if (big) 16f else 11f) + 3f
             val life = Random.nextFloat() * 0.35f + 0.35f
             particles.add(
                 Particle(
@@ -602,526 +677,454 @@ class GravityLauncherView(context: Context) : View(context) {
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
     }
 
-    private fun updateEffects() {
+    private fun damageTarget(target: TargetBlock, damage: Int) {
+        if (target.destroyed) return
+        target.hp -= damage
+        if (target.hp <= 0) {
+            target.destroyed = true
+            score += if (target.maxHp > 1) 250 else 100
+            val isExplosive = target.kind == TargetKind.EXPLOSIVE
+            spawnExplosion(target.x, target.y, big = isExplosive)
+
+            // Взрывная иконка сносит соседние цели в радиусе 230 px
+            if (isExplosive) {
+                for (other in targets) {
+                    if (!other.destroyed && other != target) {
+                        val d = hypot(other.x - target.x, other.y - target.y)
+                        if (d < 230f) {
+                            damageTarget(other, 2)
+                        }
+                    }
+                }
+            }
+        } else {
+            score += 50
+            playBumpSound(14f)
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    private fun stepSimulation() {
         val iterP = particles.iterator()
         while (iterP.hasNext()) {
             val p = iterP.next()
             p.x += p.vx
             p.y += p.vy
             p.vx *= 0.94f
-            p.vy = p.vy * 0.94f + 0.25f
+            p.vy = p.vy * 0.94f + 0.28f
             p.life -= 0.025f
-            if (p.life <= 0f) {
-                iterP.remove()
-            }
+            if (p.life <= 0f) iterP.remove()
         }
 
         val iterW = shockwaves.iterator()
         while (iterW.hasNext()) {
             val w = iterW.next()
-            w.radius += 9f
-            w.alpha -= 14
-            if (w.alpha <= 0 || w.radius >= w.maxRadius) {
-                iterW.remove()
+            w.radius += 11f
+            w.alpha -= 15
+            if (w.alpha <= 0 || w.radius >= w.maxRadius) iterW.remove()
+        }
+
+        if (state != ScreenState.PLAYING || width == 0 || height == 0) return
+
+        val minX = 0f
+        val maxX = width.toFloat()
+        val minY = topInset + 96f
+        val maxY = height.toFloat() - bottomInset - 40f
+
+        // Движение сбитых (но ещё не уничтоженных) целей
+        for (t in targets) {
+            if (t.destroyed) continue
+            if (abs(t.vx) > 0.05f || abs(t.vy) > 0.05f) {
+                t.x += t.vx
+                t.y += t.vy
+                t.vx *= 0.94f
+                t.vy *= 0.94f
+                if (t.x - t.radius < minX) {
+                    t.x = minX + t.radius
+                    t.vx = -t.vx * 0.6f
+                } else if (t.x + t.radius > maxX) {
+                    t.x = maxX - t.radius
+                    t.vx = -t.vx * 0.6f
+                }
+                if (t.y - t.radius < minY) {
+                    t.y = minY + t.radius
+                    t.vy = -t.vy * 0.6f
+                } else if (t.y + t.radius > maxY) {
+                    t.y = maxY - t.radius
+                    t.vy = -t.vy * 0.6f
+                }
             }
+        }
+
+        if (isProjectileFlying) {
+            shooterVy += 0.32f
+            shooterVx *= 0.995f
+            shooterVy *= 0.995f
+            shooterX += shooterVx
+            shooterY += shooterVy
+
+            // Отскок от боковых стен и потолка
+            if (shooterX - shooterRadius < minX) {
+                shooterX = minX + shooterRadius
+                shooterVx = -shooterVx * 0.72f
+                playBumpSound(abs(shooterVx))
+            } else if (shooterX + shooterRadius > maxX) {
+                shooterX = maxX - shooterRadius
+                shooterVx = -shooterVx * 0.72f
+                playBumpSound(abs(shooterVx))
+            }
+
+            if (shooterY - shooterRadius < minY) {
+                shooterY = minY + shooterRadius
+                shooterVy = -shooterVy * 0.72f
+                playBumpSound(abs(shooterVy))
+            }
+
+            // Столкновение с барьерами
+            for (wall in barriers) {
+                val r = wall.rect
+                val closestX = shooterX.coerceIn(r.left, r.right)
+                val closestY = shooterY.coerceIn(r.top, r.bottom)
+                val dx = shooterX - closestX
+                val dy = shooterY - closestY
+                val distSq = dx * dx + dy * dy
+                if (distSq < shooterRadius * shooterRadius) {
+                    val dist = max(0.01f, sqrt(distSq))
+                    val nx = dx / dist
+                    val ny = dy / dist
+                    shooterX += nx * (shooterRadius - dist)
+                    shooterY += ny * (shooterRadius - dist)
+                    val dot = shooterVx * nx + shooterVy * ny
+                    if (dot < 0f) {
+                        shooterVx -= 1.75f * dot * nx
+                        shooterVy -= 1.75f * dot * ny
+                        playBumpSound(hypot(shooterVx, shooterVy))
+                    }
+                }
+            }
+
+            // Столкновение снаряда с целями-иконками
+            for (t in targets) {
+                if (t.destroyed) continue
+                val dx = t.x - shooterX
+                val dy = t.y - shooterY
+                val distSq = dx * dx + dy * dy
+                val minDist = shooterRadius + t.radius
+                if (distSq < minDist * minDist && distSq > 0.001f) {
+                    val dist = sqrt(distSq)
+                    val nx = dx / dist
+                    val ny = dy / dist
+                    val overlap = minDist - dist
+
+                    shooterX -= nx * overlap * 0.5f
+                    shooterY -= ny * overlap * 0.5f
+                    t.x += nx * overlap * 0.5f
+                    t.y += ny * overlap * 0.5f
+
+                    val impact = hypot(shooterVx, shooterVy)
+                    t.vx += nx * impact * 0.55f
+                    t.vy += ny * impact * 0.55f
+
+                    shooterVx = (shooterVx - nx * impact * 0.65f) * 0.82f
+                    shooterVy = (shooterVy - ny * impact * 0.65f) * 0.82f
+
+                    damageTarget(t, 1)
+                }
+            }
+
+            val speed = hypot(shooterVx, shooterVy)
+            val elapsed = System.currentTimeMillis() - flightStartTime
+            val outBottom = shooterY - shooterRadius > maxY
+            if (outBottom || (speed < 1.3f && elapsed > 600L) || elapsed > 4500L) {
+                finishShot()
+            }
+        }
+    }
+
+    private fun finishShot() {
+        isProjectileFlying = false
+        val remaining = targets.count { !it.destroyed }
+        if (remaining == 0) {
+            earnedStars = when {
+                shotsLeft >= 2 -> 3
+                shotsLeft == 1 -> 2
+                else -> 1
+            }
+            score += shotsLeft * 300
+            if (currentLevel >= unlockedLevel && currentLevel < totalLevels) {
+                unlockedLevel = currentLevel + 1
+                prefs.edit().putInt("unlocked_level", unlockedLevel).apply()
+            }
+            state = ScreenState.LEVEL_WIN
+            playWinSound()
+        } else if (shotsLeft <= 0) {
+            state = ScreenState.LEVEL_FAIL
+        } else {
+            resetShooter()
         }
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgDimPaint)
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
-        updateEffects()
+        stepSimulation()
 
-        if (isGameMode) {
-            stepGamePhysics()
+        if (state == ScreenState.LEVEL_SELECT) {
+            drawLevelSelect(canvas)
+            postInvalidateOnAnimation()
+            return
+        }
 
-            slingshotApp?.let { shooter ->
-                if (isAiming) {
-                    val pullDx = shooter.x - aimCurrentX
-                    val pullDy = shooter.y - aimCurrentY
-                    canvas.drawLine(shooter.x, shooter.y, aimCurrentX, aimCurrentY, aimLinePaint)
+        // Верхняя панель HUD
+        canvas.drawRect(0f, 0f, width.toFloat(), topInset + 94f, topBarPaint)
+        canvas.drawText("Уровень $currentLevel/$totalLevels", 24f, topInset + 44f, hudTextPaint)
+        canvas.drawText("Выстрелы: $shotsLeft   Очки: $score", 24f, topInset + 80f, hudSubPaint)
 
-                    val launchVx = (pullDx * 0.24f).coerceIn(-maxSpeed, maxSpeed)
-                    val launchVy = (pullDy * 0.24f).coerceIn(-maxSpeed, maxSpeed)
-                    for (stepIdx in 1..8) {
-                        val t = stepIdx * 2.2f
-                        val px = shooter.x + launchVx * t
-                        val py = shooter.y + launchVy * t + 0.5f * 0.35f * t * t
-                        canvas.drawCircle(px, py, max(4f, 11f - stepIdx * 0.8f), aimDotPaint)
-                    }
+        canvas.drawRoundRect(restartBtnRect, 16f, 16f, btnPaint)
+        canvas.drawText("Заново", restartBtnRect.centerX(), restartBtnRect.centerY() + 9f, btnTextPaint)
+
+        canvas.drawRoundRect(levelsBtnRect, 16f, 16f, accentBtnPaint)
+        canvas.drawText("Уровни", levelsBtnRect.centerX(), levelsBtnRect.centerY() + 9f, btnTextPaint)
+
+        // Барьеры
+        for (wall in barriers) {
+            canvas.drawRoundRect(wall.rect, 12f, 12f, barrierPaint)
+            canvas.drawRoundRect(wall.rect, 12f, 12f, barrierStrokePaint)
+        }
+
+        // Цели-иконки
+        for (t in targets) {
+            if (t.destroyed) continue
+            val border = when (t.kind) {
+                TargetKind.ARMORED -> if (t.hp > 1) armoredBorderPaint else normalBorderPaint
+                TargetKind.EXPLOSIVE -> explosiveBorderPaint
+                TargetKind.NORMAL -> normalBorderPaint
+            }
+            drawIconCard(canvas, t.iconBitmap, t.x, t.y, t.radius, border)
+        }
+
+        // Точка рогатки и резинка натяжения
+        if (state == ScreenState.PLAYING && (shotsLeft > 0 || isProjectileFlying)) {
+            canvas.drawCircle(shooterAnchorX, shooterAnchorY, 12f, aimDotPaint)
+            if (isAiming) {
+                canvas.drawLine(shooterAnchorX, shooterAnchorY, shooterX, shooterY, slingshotBandPaint)
+                val pullDx = shooterAnchorX - shooterX
+                val pullDy = shooterAnchorY - shooterY
+                val vx = (pullDx * 0.16f).coerceIn(-maxSpeed, maxSpeed)
+                val vy = (pullDy * 0.16f).coerceIn(-maxSpeed, maxSpeed)
+                for (i in 1..9) {
+                    val t = i * 2.4f
+                    val px = shooterAnchorX + vx * t
+                    val py = shooterAnchorY + vy * t + 0.5f * 0.32f * t * t
+                    canvas.drawCircle(px, py, max(4f, 11f - i * 0.7f), aimDotPaint)
                 }
             }
-
-            for (app in apps) {
-                if (app.x < -app.radius * 2f || app.y < -app.radius * 2f) continue
-                val isShooter = app == slingshotApp
-                drawAppSquare(canvas, app, isSlingshot = isShooter)
-            }
-
-            canvas.drawText("Взрывов: $hitCount", 28f, topInset + 60f, gameHudPaint)
-        } else {
-            stepGravityPhysics()
-
-            for (app in apps) {
-                drawAppSquare(canvas, app, isSlingshot = false)
+            shooterBitmap?.let { bmp ->
+                drawIconCard(canvas, bmp, shooterX, shooterY, shooterRadius, shooterBorderPaint)
             }
         }
 
+        // Ударные волны и частицы
         for (w in shockwaves) {
-            shockwavePaint.color = Color.argb(w.alpha.coerceIn(0, 255), 255, 200, 90)
+            shockwavePaint.color = Color.argb(
+                w.alpha.coerceIn(0, 255),
+                Color.red(w.color),
+                Color.green(w.color),
+                Color.blue(w.color)
+            )
             canvas.drawCircle(w.x, w.y, w.radius, shockwavePaint)
         }
 
         for (p in particles) {
             val alpha = ((p.life / p.maxLife) * 255f).toInt().coerceIn(0, 255)
-            particlePaint.color = Color.argb(
-                alpha,
-                Color.red(p.color),
-                Color.green(p.color),
-                Color.blue(p.color)
-            )
+            particlePaint.color = Color.argb(alpha, Color.red(p.color), Color.green(p.color), Color.blue(p.color))
             canvas.drawCircle(p.x, p.y, p.radius * (p.life / p.maxLife).coerceAtLeast(0.2f), particlePaint)
         }
 
-        if (width > 0) {
-            canvas.drawRoundRect(
-                gameToggleRect,
-                22f,
-                22f,
-                if (isGameMode) toggleBtnActivePaint else toggleBtnPaint
-            )
-            canvas.drawText(
-                if (isGameMode) "Игра: ВКЛ" else "Игра: ВЫКЛ",
-                gameToggleRect.centerX(),
-                gameToggleRect.centerY() + 10f,
-                btnTextPaint
-            )
-        }
-
-        if (showDefaultPrompt && width > 0 && !isGameMode) {
-            drawDefaultLauncherBanner(canvas)
-        }
-
-        if (apps.isNotEmpty()) {
-            val bottomHint = if (isGameMode) {
-                "Оттяни иконку и отпусти — сбивает цели со взрывом (приложения не запускаются)"
-            } else {
-                "Встряхни — перемешать · Двойной тап — сетка"
-            }
-            canvas.drawText(
-                bottomHint,
-                width / 2f,
-                height - bottomInset - 26f,
-                hintPaint
-            )
+        if (state == ScreenState.LEVEL_WIN || state == ScreenState.LEVEL_FAIL) {
+            drawEndModal(canvas)
         }
 
         postInvalidateOnAnimation()
     }
 
-    private fun drawAppSquare(canvas: Canvas, app: AppItem, isSlingshot: Boolean) {
-        val half = app.radius
-        val cornerRadius = half * 0.44f
-
+    private fun drawIconCard(
+        canvas: Canvas,
+        bmp: Bitmap,
+        cx: Float,
+        cy: Float,
+        half: Float,
+        borderPaint: Paint
+    ) {
+        val corner = half * 0.44f
         canvas.save()
-        canvas.translate(app.x, app.y)
+        canvas.translate(cx, cy)
 
         shadowRect.set(-half + 4f, -half + 7f, half + 4f, half + 7f)
-        canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
+        canvas.drawRoundRect(shadowRect, corner, corner, shadowPaint)
 
-        canvas.drawBitmap(app.iconBitmap, -half, -half, bitmapPaint)
+        canvas.drawBitmap(bmp, -half, -half, bitmapPaint)
 
-        squareRect.set(-half + 1.5f, -half + 1.5f, half - 1.5f, half - 1.5f)
-        canvas.drawRoundRect(
-            squareRect,
-            cornerRadius,
-            cornerRadius,
-            if (isSlingshot) slingshotBorderPaint else borderPaint
-        )
+        squareRect.set(-half + 2f, -half + 2f, half - 2f, half - 2f)
+        canvas.drawRoundRect(squareRect, corner, corner, borderPaint)
 
         canvas.restore()
     }
 
-    private fun drawDefaultLauncherBanner(canvas: Canvas) {
-        val margin = 28f
-        val left = margin
-        val right = width - margin
-        val top = topInset + 96f
-        val bannerHeight = 176f
-        val bottom = top + bannerHeight
+    private fun drawLevelSelect(canvas: Canvas) {
+        canvas.drawText("Выбор уровня", width / 2f, topInset + 95f, titleCenterPaint)
+        canvas.drawText("Синяя рамка — 2 удара · Красная — взрывная", width / 2f, topInset + 142f, subtitleCenterPaint)
 
-        bannerRect.set(left, top, right, bottom)
-        canvas.drawRoundRect(bannerRect, 28f, 28f, bannerBgPaint)
-        canvas.drawRoundRect(bannerRect, 28f, 28f, bannerBorderPaint)
+        for (i in 0 until totalLevels) {
+            val levelNum = i + 1
+            val rect = levelCardRects[i]
+            val isUnlocked = levelNum <= unlockedLevel
 
-        canvas.drawText("Gravity Launcher", left + 26f, top + 52f, bannerTitlePaint)
-        canvas.drawText("Назначить домашним экраном по умолчанию?", left + 26f, top + 92f, bannerSubPaint)
+            canvas.drawRoundRect(rect, 24f, 24f, if (isUnlocked) btnPaint else lockedCardPaint)
+            canvas.drawRoundRect(rect, 24f, 24f, modalStrokePaint)
 
-        val btnTop = top + 112f
-        val btnBottom = bottom - 18f
-        val dismissW = 150f
-        val chooseW = 190f
-
-        dismissButtonRect.set(right - dismissW - chooseW - 42f, btnTop, right - chooseW - 42f, btnBottom)
-        chooseButtonRect.set(right - chooseW - 26f, btnTop, right - 26f, btnBottom)
-
-        canvas.drawRoundRect(dismissButtonRect, 18f, 18f, dismissBtnPaint)
-        canvas.drawRoundRect(chooseButtonRect, 18f, 18f, chooseBtnPaint)
-
-        val textY = btnTop + (btnBottom - btnTop) / 2f + 10f
-        canvas.drawText("Скрыть", dismissButtonRect.centerX(), textY, btnTextPaint)
-        canvas.drawText("Выбрать", chooseButtonRect.centerX(), textY, btnTextPaint)
-    }
-
-    private fun stepGamePhysics() {
-        if (width == 0 || height == 0 || apps.isEmpty()) return
-
-        val activeApps = apps.filter { it.x >= 0f && it.y >= 0f }
-        val minX = 0f
-        val maxX = width.toFloat()
-        val minY = topInset + 90f
-        val maxY = height.toFloat() - bottomInset - 75f
-
-        for (app in activeApps) {
-            if (app == slingshotApp && isAiming) continue
-
-            val speed = hypot(app.vx, app.vy)
-            if (speed > 0.05f) {
-                app.vy += 0.35f
-                app.vx *= 0.992f
-                app.vy *= 0.992f
-                app.x += app.vx
-                app.y += app.vy
-            }
-
-            if (app.x - app.radius < minX) {
-                app.x = minX + app.radius
-                app.vx = -app.vx * 0.55f
-                playBumpSound(abs(app.vx))
-            } else if (app.x + app.radius > maxX) {
-                app.x = maxX - app.radius
-                app.vx = -app.vx * 0.55f
-                playBumpSound(abs(app.vx))
-            }
-
-            if (app.y - app.radius < minY) {
-                app.y = minY + app.radius
-                app.vy = -app.vy * 0.55f
-                playBumpSound(abs(app.vy))
-            } else if (app.y + app.radius > maxY) {
-                app.y = maxY - app.radius
-                app.vy = -app.vy * 0.65f
-                app.vx *= 0.85f
-                if (abs(app.vy) < 1.2f) app.vy = 0f
-            }
-        }
-
-        for (i in 0 until activeApps.size) {
-            val a = activeApps[i]
-            for (j in i + 1 until activeApps.size) {
-                val b = activeApps[j]
-                val dx = b.x - a.x
-                val dy = b.y - a.y
-                val distSq = dx * dx + dy * dy
-                val minDist = (a.radius + b.radius) * 1.04f
-
-                if (distSq < minDist * minDist && distSq > 0.001f) {
-                    val dist = sqrt(distSq)
-                    val nx = dx / dist
-                    val ny = dy / dist
-                    val overlap = (minDist - dist) * 0.5f
-
-                    a.x -= nx * overlap
-                    a.y -= ny * overlap
-                    b.x += nx * overlap
-                    b.y += ny * overlap
-
-                    val rvx = b.vx - a.vx
-                    val rvy = b.vy - a.vy
-                    val velAlongNormal = rvx * nx + rvy * ny
-
-                    if (velAlongNormal < 0f) {
-                        val impact = abs(velAlongNormal)
-                        val impulse = -1.35f * velAlongNormal * 0.5f
-                        a.vx = (a.vx - impulse * nx).coerceIn(-maxSpeed, maxSpeed)
-                        a.vy = (a.vy - impulse * ny).coerceIn(-maxSpeed, maxSpeed)
-                        b.vx = (b.vx + impulse * nx).coerceIn(-maxSpeed, maxSpeed)
-                        b.vy = (b.vy + impulse * ny).coerceIn(-maxSpeed, maxSpeed)
-
-                        if (impact > 7.5f) {
-                            hitCount++
-                            val target = if (a == slingshotApp) b else if (b == slingshotApp) a else b
-                            spawnExplosion(target.x, target.y, Color.rgb(255, 145, 50))
-                        } else {
-                            playBumpSound(impact)
-                        }
-                    }
-                }
-            }
+            canvas.drawText(
+                "Уровень $levelNum",
+                rect.centerX(),
+                rect.centerY() - 6f,
+                hudTextPaint.apply { textAlign = Paint.Align.CENTER }
+            )
+            canvas.drawText(
+                if (isUnlocked) "Играть" else "Закрыто",
+                rect.centerX(),
+                rect.centerY() + 36f,
+                btnTextPaint
+            )
+            hudTextPaint.textAlign = Paint.Align.LEFT
         }
     }
 
-    private fun stepGravityPhysics() {
-        if (width == 0 || height == 0 || apps.isEmpty()) return
+    private fun drawEndModal(canvas: Canvas) {
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), overlayPaint)
+        canvas.drawRoundRect(modalRect, 28f, 28f, modalCardPaint)
+        canvas.drawRoundRect(modalRect, 28f, 28f, modalStrokePaint)
 
-        val alpha = 0.14f
-        gx += (targetGx - gx) * alpha
-        gy += (targetGy - gy) * alpha
-
-        val damping = 0.92f
-        val bounce = 0.16f
-        val gravityScale = 0.045f
-        val minX = 0f
-        val maxX = width.toFloat()
-        val minY = topInset + 80f
-        val maxY = height.toFloat() - bottomInset - 60f
-
-        for (app in apps) {
-            if (app.isDragged) continue
-
-            app.vx = ((app.vx + gx * gravityScale) * damping).coerceIn(-maxSpeed, maxSpeed)
-            app.vy = ((app.vy + gy * gravityScale) * damping).coerceIn(-maxSpeed, maxSpeed)
-
-            if (abs(app.vx) < 0.08f && abs(gx) < 0.6f) app.vx = 0f
-            if (abs(app.vy) < 0.08f && abs(gy) < 0.6f) app.vy = 0f
-
-            app.x += app.vx
-            app.y += app.vy
-            app.angle = 0f
-            app.vAngle = 0f
-
-            if (app.x - app.radius < minX) {
-                app.x = minX + app.radius
-                val impact = abs(app.vx)
-                if (impact > 4f) {
-                    triggerMicroHaptic(impact)
-                    playBumpSound(impact)
-                }
-                app.vx = if (impact < 0.8f) 0f else -app.vx * bounce
-            } else if (app.x + app.radius > maxX) {
-                app.x = maxX - app.radius
-                val impact = abs(app.vx)
-                if (impact > 4f) {
-                    triggerMicroHaptic(impact)
-                    playBumpSound(impact)
-                }
-                app.vx = if (impact < 0.8f) 0f else -app.vx * bounce
-            }
-
-            if (app.y - app.radius < minY) {
-                app.y = minY + app.radius
-                val impact = abs(app.vy)
-                if (impact > 4f) {
-                    triggerMicroHaptic(impact)
-                    playBumpSound(impact)
-                }
-                app.vy = if (impact < 0.8f) 0f else -app.vy * bounce
-            } else if (app.y + app.radius > maxY) {
-                app.y = maxY - app.radius
-                val impact = abs(app.vy)
-                if (impact > 4f) {
-                    triggerMicroHaptic(impact)
-                    playBumpSound(impact)
-                }
-                app.vy = if (impact < 0.8f) 0f else -app.vy * bounce
-            }
+        val isWin = state == ScreenState.LEVEL_WIN
+        val title = if (isWin) "Уровень $currentLevel пройден!" else "Выстрелы закончились"
+        val sub = if (isWin) {
+            "Звёзды: ${"★".repeat(earnedStars)}${"☆".repeat(3 - earnedStars)}   Очки: $score"
+        } else {
+            "Осталось целей: ${targets.count { !it.destroyed }}"
         }
 
-        repeat(6) {
-            for (i in 0 until apps.size) {
-                val a = apps[i]
-                for (j in i + 1 until apps.size) {
-                    val b = apps[j]
-                    val dx = b.x - a.x
-                    val dy = b.y - a.y
-                    val distSq = dx * dx + dy * dy
-                    val minDist = (a.radius + b.radius) * 1.04f
+        canvas.drawText(title, modalRect.centerX(), modalRect.top + 95f, titleCenterPaint)
+        canvas.drawText(sub, modalRect.centerX(), modalRect.top + 165f, subtitleCenterPaint)
 
-                    if (distSq < minDist * minDist && distSq > 0.001f) {
-                        val dist = sqrt(distSq)
-                        val nx = dx / dist
-                        val ny = dy / dist
-                        val overlap = minDist - dist
+        canvas.drawRoundRect(modalSecondaryBtnRect, 18f, 18f, btnPaint)
+        canvas.drawText("Уровни", modalSecondaryBtnRect.centerX(), modalSecondaryBtnRect.centerY() + 9f, btnTextPaint)
 
-                        val slop = 0.5f
-                        val correction = max(0f, overlap - slop) * 0.4f
-                        val moveX = nx * correction
-                        val moveY = ny * correction
-
-                        if (!a.isDragged) {
-                            a.x -= moveX
-                            a.y -= moveY
-                        }
-                        if (!b.isDragged) {
-                            b.x += moveX
-                            b.y += moveY
-                        }
-
-                        val rvx = b.vx - a.vx
-                        val rvy = b.vy - a.vy
-                        val velAlongNormal = rvx * nx + rvy * ny
-
-                        if (velAlongNormal < 0f) {
-                            val impactSpeed = abs(velAlongNormal)
-                            if (impactSpeed > 8f) {
-                                playBumpSound(impactSpeed)
-                            }
-                            val effectiveBounce = if (impactSpeed < 1.2f) 0f else bounce
-                            val impulse = -(1f + effectiveBounce) * velAlongNormal * 0.5f
-
-                            if (!a.isDragged) {
-                                a.vx = (a.vx - impulse * nx).coerceIn(-maxSpeed, maxSpeed)
-                                a.vy = (a.vy - impulse * ny).coerceIn(-maxSpeed, maxSpeed)
-                            }
-                            if (!b.isDragged) {
-                                b.vx = (b.vx + impulse * nx).coerceIn(-maxSpeed, maxSpeed)
-                                b.vy = (b.vy + impulse * ny).coerceIn(-maxSpeed, maxSpeed)
-                            }
-                        }
-                    }
-                }
-            }
+        canvas.drawRoundRect(modalPrimaryBtnRect, 18f, 18f, if (isWin) greenBtnPaint else accentBtnPaint)
+        val primaryLabel = when {
+            isWin && currentLevel < totalLevels -> "Дальше"
+            isWin -> "Сначала"
+            else -> "Повторить"
         }
-    }
-
-    private fun triggerMicroHaptic(speed: Float) {
-        val now = System.currentTimeMillis()
-        if (speed > 12f && now - lastHapticTime > 90L) {
-            lastHapticTime = now
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        }
+        canvas.drawText(primaryLabel, modalPrimaryBtnRect.centerX(), modalPrimaryBtnRect.centerY() + 9f, btnTextPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            if (gameToggleRect.contains(event.x, event.y)) {
-                toggleGameMode()
+            if (state == ScreenState.LEVEL_SELECT) {
+                for (i in 0 until totalLevels) {
+                    if (levelCardRects[i].contains(event.x, event.y) && (i + 1) <= unlockedLevel) {
+                        startLevel(i + 1)
+                        return true
+                    }
+                }
                 return true
             }
-            if (!isGameMode && showDefaultPrompt) {
-                if (chooseButtonRect.contains(event.x, event.y)) {
-                    openDefaultLauncherSettings()
-                    return true
-                }
-                if (dismissButtonRect.contains(event.x, event.y)) {
-                    showDefaultPrompt = false
+
+            if (state == ScreenState.LEVEL_WIN || state == ScreenState.LEVEL_FAIL) {
+                if (modalSecondaryBtnRect.contains(event.x, event.y)) {
+                    state = ScreenState.LEVEL_SELECT
                     invalidate()
                     return true
                 }
+                if (modalPrimaryBtnRect.contains(event.x, event.y)) {
+                    if (state == ScreenState.LEVEL_WIN) {
+                        val next = if (currentLevel < totalLevels) currentLevel + 1 else 1
+                        startLevel(next)
+                    } else {
+                        startLevel(currentLevel)
+                    }
+                    return true
+                }
+                return true
+            }
+
+            if (levelsBtnRect.contains(event.x, event.y)) {
+                state = ScreenState.LEVEL_SELECT
+                invalidate()
+                return true
+            }
+            if (restartBtnRect.contains(event.x, event.y)) {
+                startLevel(currentLevel)
+                return true
             }
         }
 
-        gestureDetector.onTouchEvent(event)
-
-        if (isGameMode) {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    val tapped = apps.asReversed().firstOrNull { app ->
-                        app.x >= 0f &&
-                            abs(event.x - app.x) <= app.radius * 1.2f &&
-                            abs(event.y - app.y) <= app.radius * 1.2f
-                    }
-                    if (tapped != null) {
-                        slingshotApp = tapped
-                        isAiming = true
-                        aimCurrentX = event.x
-                        aimCurrentY = event.y
-                        tapped.vx = 0f
-                        tapped.vy = 0f
-                    }
-                    return true
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    if (isAiming) {
-                        aimCurrentX = event.x
-                        aimCurrentY = event.y
-                    }
-                    return true
-                }
-
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (isAiming) {
-                        slingshotApp?.let { shooter ->
-                            val pullDx = shooter.x - event.x
-                            val pullDy = shooter.y - event.y
-                            val pullDist = hypot(pullDx, pullDy)
-                            if (pullDist > 22f) {
-                                shooter.vx = (pullDx * 0.24f).coerceIn(-maxSpeed, maxSpeed)
-                                shooter.vy = (pullDy * 0.24f).coerceIn(-maxSpeed, maxSpeed)
-                                playLaunchSound()
-                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            }
-                        }
-                    }
-                    isAiming = false
-                    return true
-                }
-            }
+        if (state != ScreenState.PLAYING || isProjectileFlying || shotsLeft <= 0) {
             return true
         }
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                touchStartX = event.x
-                touchStartY = event.y
-                lastTouchX = event.x
-                lastTouchY = event.y
-                isDraggingMoved = false
-
-                draggedApp = apps.asReversed().firstOrNull { app ->
-                    abs(event.x - app.x) <= app.radius * 1.15f &&
-                        abs(event.y - app.y) <= app.radius * 1.15f
-                }
-                draggedApp?.apply {
-                    isDragged = true
-                    vx = 0f
-                    vy = 0f
-                    vAngle = 0f
-                    apps.remove(this)
-                    apps.add(this)
+                if (hypot(event.x - shooterAnchorX, event.y - shooterAnchorY) <= shooterRadius * 2.2f) {
+                    isAiming = true
+                    updateAimPosition(event.x, event.y)
                 }
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                draggedApp?.let { app ->
-                    val dx = event.x - lastTouchX
-                    val dy = event.y - lastTouchY
-                    if (hypot(event.x - touchStartX, event.y - touchStartY) > 18f) {
-                        isDraggingMoved = true
-                    }
-                    app.x = event.x
-                    app.y = event.y
-                    app.vx = (dx * 0.5f).coerceIn(-maxSpeed, maxSpeed)
-                    app.vy = (dy * 0.5f).coerceIn(-maxSpeed, maxSpeed)
-                    lastTouchX = event.x
-                    lastTouchY = event.y
+                if (isAiming) {
+                    updateAimPosition(event.x, event.y)
                 }
                 return true
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                draggedApp?.let { app ->
-                    app.isDragged = false
-                    if (!isDraggingMoved && event.actionMasked == MotionEvent.ACTION_UP) {
-                        launchApp(app.packageName)
+                if (isAiming) {
+                    isAiming = false
+                    val pullDx = shooterAnchorX - shooterX
+                    val pullDy = shooterAnchorY - shooterY
+                    if (hypot(pullDx, pullDy) > 28f) {
+                        shooterVx = (pullDx * 0.16f).coerceIn(-maxSpeed, maxSpeed)
+                        shooterVy = (pullDy * 0.16f).coerceIn(-maxSpeed, maxSpeed)
+                        shotsLeft--
+                        isProjectileFlying = true
+                        flightStartTime = System.currentTimeMillis()
+                        playLaunchSound()
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    } else {
+                        shooterX = shooterAnchorX
+                        shooterY = shooterAnchorY
                     }
                 }
-                draggedApp = null
                 return true
             }
         }
         return super.onTouchEvent(event)
     }
 
-    private fun launchApp(packageName: String) {
-        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
-        if (launchIntent != null) {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(launchIntent)
+    private fun updateAimPosition(touchX: Float, touchY: Float) {
+        val maxPull = 230f
+        val dx = touchX - shooterAnchorX
+        val dy = touchY - shooterAnchorY
+        val dist = hypot(dx, dy)
+        if (dist > maxPull) {
+            shooterX = shooterAnchorX + (dx / dist) * maxPull
+            shooterY = shooterAnchorY + (dy / dist) * maxPull
+        } else {
+            shooterX = touchX
+            shooterY = touchY
         }
     }
 }
